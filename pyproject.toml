@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trackb"
+version = "0.1.0"
+description = "Track B — 좌표 기반 RL 드론 게이트 통과"
+requires-python = ">=3.12"
+
+# gym-pybullet-drones 는 PyPI에 없어 여기 넣지 않는다.
+# 클론 후 editable 설치해야 한다 (environment.yml 주석 참고).
+dependencies = [
+    "numpy",
+    "scipy",
+    "pyyaml",
+]
+
+[tool.setuptools]
+packages = ["trackb", "trackb.control", "trackb.envs", "trackb.reward", "trackb.track"]
+
+[tool.setuptools.package-data]
+trackb = ["config/*.yaml", "config/tracks/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

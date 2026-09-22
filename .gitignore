@@ -1,0 +1,22 @@
+# 학습 산출물 — 용량이 크고 재현은 config 스냅샷 + git_commit 으로 한다.
+runs/
+logs/
+*.zip
+
+# 외부 레포 클론. environment.yml 주석의 절차대로 각자 클론해서 editable 설치한다.
+# 여기 커밋하면 upstream 이력과 섞이고 165MB가 따라온다.
+gym-pybullet-drones/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# 가상환경
+.venv/
+venv/
+
+# macOS
+.DS_Store

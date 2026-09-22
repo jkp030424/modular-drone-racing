@@ -1,0 +1,57 @@
+# conda env create -f environment.yml && conda activate drones
+#
+# 이후 두 단계를 반드시 수동으로 실행한다 (아래 pip 목록에 없음):
+#
+#   1) pybullet — Python 3.10 초과 버전은 prebuilt wheel이 없어 소스 빌드가 필요하다.
+#      macOS:  CFLAGS="-Dfdopen=fdopen" pip install pybullet==3.2.7 --no-cache-dir
+#      Ubuntu: sudo apt install build-essential && pip install pybullet==3.2.7
+#
+#   2) gym-pybullet-drones — PyPI에 없는 패키지다. 클론 후 editable 설치한다.
+#      git clone https://github.com/learnsyslab/gym-pybullet-drones.git
+#      cd gym-pybullet-drones && pip install -e .
+#      (검증 시점 커밋: 7ebad1ecabd28a7000add2d05f888aa2e837c2cc / v2.2.0)
+#
+#   3) trackb — 이 저장소 자체. 루트에서 editable 설치한다.
+#      pip install -e . --no-deps
+
+name: drones
+
+channels:
+  - defaults
+
+dependencies:
+  - python=3.12.13
+  - pip
+  - pip:
+      - cloudpickle==3.1.2
+      - contourpy==1.4.0
+      - control==0.10.2
+      - cycler==0.12.1
+      - farama-notifications==0.0.6
+      - filelock==3.32.6
+      - fonttools==4.65.0
+      - fsspec==2026.7.0
+      - gymnasium==1.3.0
+      - iniconfig==2.3.0
+      - jinja2==3.1.6
+      - kiwisolver==1.5.1
+      - markupsafe==3.0.3
+      - matplotlib==3.11.2
+      - mpmath==1.3.0
+      - networkx==3.6.1
+      - numpy==2.5.3
+      - pillow==12.3.0
+      - pluggy==1.6.0
+      - pygments==2.21.0
+      - pyparsing==3.3.2
+      - pytest==9.1.1
+      - python-dateutil==2.9.0.post0
+      - pyyaml==6.0.3
+      - scipy==1.18.1
+      - setuptools==84.0.0
+      - six==1.17.0
+      - stable-baselines3==2.9.0
+      - sympy==1.14.0
+      - torch==2.14.0
+      - transforms3d==0.4.2
+      - typing-extensions==4.16.0

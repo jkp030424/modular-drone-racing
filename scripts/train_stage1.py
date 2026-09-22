@@ -1,0 +1,231 @@
+"""커리큘럼 단계별 PPO 학습 (기본 1단계 = 자세 제어·호버링).
+
+CLAUDE.md "실험 관리" 규칙을 지킨다.
+  - 시드 고정 (SB3 + 환경 + 벡터 env 인덱스별)
+  - 실행마다 설정 스냅샷 저장 (runs/<run>/config/ 에 YAML 원본 + args + git commit)
+  - 커리큘럼 단계별 체크포인트 분리 저장 (runs/ 이름에 stage 포함)
+  - 텐서보드 로깅 — 학습 곡선은 발표 자료로 쓴다
+
+렌더링 없음(DIRECT). 관측이 좌표 숫자라 이미지가 필요 없고, 이 성질이 원격 GPU에서
+OpenGL 없이 돌 수 있는 근거다 (CLAUDE.md "렌더링").
+
+사용:
+    caffeinate -i python scripts/train_stage1.py --timesteps 30000 --run-name smoke \
+        > logs/smoke.log 2>&1 &
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+from stable_baselines3 import PPO
+from stable_baselines3.common.callbacks import BaseCallback, CheckpointCallback
+from stable_baselines3.common.env_util import make_vec_env
+from stable_baselines3.common.utils import set_random_seed
+from stable_baselines3.common.vec_env import SubprocVecEnv
+
+from trackb.control.ctbr import default_config_path
+from trackb.envs.gate_env import GateEnv, InitPerturb, default_track_path
+from trackb.envs.policy_repeat import PolicyRepeatWrapper
+from trackb.reward.monorace import default_reward_path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def make_env(stage: int, track: Path, perturb: InitPerturb | None):
+    """정책 주기(48Hz)로 보이는 환경 하나. 보상 적산 경계는 래퍼가 정한다.
+
+    Monitor(ep_rew_mean/ep_len_mean 집계)와 인덱스별 시드는 make_vec_env 가 붙인다.
+    """
+
+    def _init():
+        return PolicyRepeatWrapper(
+            GateEnv(gui=False, curriculum_stage=stage, track=track, init_perturb=perturb)
+        )
+
+    return _init
+
+
+class RewardTermsCallback(BaseCallback):
+    """항별 보상 기여와 게이트 통과율을 텐서보드에 남긴다.
+
+    항별 분해가 있어야 어느 항이 학습을 끌고 있는지 곡선으로 확인할 수 있다.
+    통과율은 2단계 이후의 실질 성공 지표다 — ep_rew_mean 은 벌점 감소만으로도 올라가서
+    "게이트를 실제로 지났는가" 를 구분하지 못한다. 실제로 2단계 첫 실험에서 통과율이
+    1.00 -> 0.12 로 무너지는 동안 ep_rew_mean 은 -4.44 -> +0.50 으로 올랐다.
+
+    종료 사유별 비율(success/crash/out_of_bounds/timeout)도 같이 남긴다. 통과율만 보면
+    "왜 실패했는가" 가 안 보인다 — 추락과 코스 이탈은 원인도 처방도 다르다.
+    """
+
+    REASONS = ("success", "crash", "out_of_bounds", "timeout")
+
+    def __init__(self, log_freq: int = 1000, window: int = 100):
+        super().__init__()
+        self.log_freq = log_freq
+        self._acc: dict[str, float] = {}
+        self._n = 0
+        self._passes = deque(maxlen=window)  # 에피소드당 통과 횟수
+        self._ep_passes: dict[int, int] = {}
+        self._reasons: deque[str] = deque(maxlen=window)
+        # 통과 시점의 게이트 중심 오차. 3단계(p_offset)의 실질 성공 지표다 — 통과율은 2단계에서
+        # 이미 1.00 이라 3단계에서 더 오를 곳이 없고, p_offset 이 듣는지는 이 값으로만 보인다.
+        self._offsets: deque[float] = deque(maxlen=window * 2)
+
+    def _on_step(self) -> bool:
+        for idx, info in enumerate(self.locals.get("infos", [])):
+            for name, value in info.get("reward_terms", {}).items():
+                self._acc[name] = self._acc.get(name, 0.0) + value
+            self._n += 1
+
+            if info.get("gate_passed", False):
+                self._ep_passes[idx] = self._ep_passes.get(idx, 0) + 1
+                self._offsets.append(float(info.get("pass_offset", 0.0)))
+            else:
+                self._ep_passes.setdefault(idx, 0)
+            if "episode" in info:  # Monitor 가 에피소드 종료 때만 넣는다
+                self._passes.append(self._ep_passes.pop(idx, 0))
+                # VecEnv 는 자동 리셋하면서 종료 스텝의 info 를 terminal_observation 과 함께
+                # 그대로 넘겨준다. 종료 사유는 그 info 에 들어 있다.
+                if "termination" in info:
+                    self._reasons.append(info["termination"])
+
+        if self._n >= self.log_freq:
+            for name, total in self._acc.items():
+                self.logger.record(f"reward_terms/{name}", total / self._n)
+            if self._passes:
+                self.logger.record("rollout/gate_pass_rate", np.mean([p > 0 for p in self._passes]))
+                self.logger.record("rollout/gates_per_episode", np.mean(self._passes))
+            if self._offsets:
+                self.logger.record("rollout/pass_offset_mean", np.mean(self._offsets))
+                self.logger.record("rollout/pass_offset_max", np.max(self._offsets))
+            if self._reasons:
+                for reason in self.REASONS:
+                    share = np.mean([r == reason for r in self._reasons])
+                    self.logger.record(f"termination/{reason}", share)
+            self._acc, self._n = {}, 0
+        return True
+
+
+def snapshot_config(run_dir: Path, args: argparse.Namespace) -> None:
+    """재현에 필요한 것 전부를 실행 디렉터리에 복사한다. 나중에 YAML을 고쳐도 이 실행은 남는다."""
+    cfg_dir = run_dir / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    for src in (default_reward_path(), default_config_path(), Path(args.track)):
+        shutil.copy2(src, cfg_dir / src.name)
+
+    try:
+        commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+        dirty = bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=REPO_ROOT, text=True).strip())
+    except subprocess.CalledProcessError:
+        commit, dirty = "unknown", True
+
+    (cfg_dir / "run.json").write_text(
+        json.dumps(
+            {**vars(args), "git_commit": commit, "git_dirty": dirty, "started": datetime.now().isoformat()},
+            indent=2,
+            default=str,
+        ),
+        encoding="utf-8",
+    )
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", type=int, default=1)
+    ap.add_argument("--timesteps", type=int, default=2_000_000)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--n-envs", type=int, default=8)
+    ap.add_argument("--run-name", type=str, default=None)
+    ap.add_argument("--track", type=str, default=str(default_track_path()))
+    ap.add_argument("--checkpoint-freq", type=int, default=100_000, help="총 스텝 기준")
+    ap.add_argument("--n-steps", type=int, default=1024, help="env당 rollout 길이")
+    ap.add_argument("--batch-size", type=int, default=2048)
+    # γ=0.99 는 48Hz에서 유효 지평이 2초뿐이라 10초 에피소드를 끝까지 버티는 신호가 닿지 않는다.
+    # 스텝당 벌점(≈0.2) > 추락(−10)을 한 스텝 미루는 이득((1−γ)·10=0.1) 이 되어
+    # "빨리 죽는 게 국소 최적"이 된다. 0.999 면 지평 ≈20초로 에피소드 전체를 덮는다.
+    ap.add_argument("--gamma", type=float, default=0.999)
+    ap.add_argument("--ent-coef", type=float, default=0.0)
+    # SB3 기본값 0.0 은 std=1.0 — 액션 범위가 [-1,1] 인데 스텝마다 전 범위 노이즈가 섞인다.
+    # 그러면 p_Δu 가 정책 평균과 무관하게 −0.08/스텝 바닥을 깔고, 481스텝이면 −40 으로
+    # p_crash(−10)를 넘겨 "즉시 추락"이 최적해가 된다 (실측: 에피소드 길이 57→32 로 수렴).
+    # exp(-2)≈0.135 로 시작해 탐색은 남기되 지터가 보상 구조를 뒤집지 않게 한다.
+    ap.add_argument("--log-std-init", type=float, default=-2.0)
+    ap.add_argument("--init-from", type=str, default=None, help="이전 단계 체크포인트에서 워밍스타트")
+    # 워밍스타트 시 log_std 는 이전 단계 끝값(거의 0에 수렴)을 물려받는다. 새 항이 켜진
+    # 단계에서는 그 좁은 분포로는 새 행동을 탐색하지 못해 이전 단계 해에 갇힌다.
+    ap.add_argument("--reset-log-std", action="store_true", help="워밍스타트 시 log_std 를 다시 초기화")
+    ap.add_argument("--perturb-init", action="store_true", help="에피소드 시작 상태 랜덤화")
+    ap.add_argument("--out", type=str, default="runs")
+    args = ap.parse_args()
+
+    name = args.run_name or datetime.now().strftime("%m%d_%H%M")
+    run_dir = REPO_ROOT / args.out / f"stage{args.stage}_{name}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_config(run_dir, args)
+
+    set_random_seed(args.seed)
+    env = make_vec_env(
+        make_env(args.stage, Path(args.track), InitPerturb() if args.perturb_init else None),
+        n_envs=args.n_envs,
+        seed=args.seed,
+        vec_env_cls=SubprocVecEnv if args.n_envs > 1 else None,
+    )
+
+    if args.init_from:
+        # 관측·액션 공간은 단계가 바뀌어도 같다 (보상 항만 켜진다) — 가중치가 그대로 맞는다.
+        model = PPO.load(
+            args.init_from,
+            env=env,
+            device="cpu",
+            tensorboard_log=str(run_dir / "tb"),
+            gamma=args.gamma,
+            ent_coef=args.ent_coef,
+        )
+        model.set_random_seed(args.seed)
+        if args.reset_log_std:
+            with torch.no_grad():
+                model.policy.log_std.fill_(args.log_std_init)
+        std = float(model.policy.log_std.exp().mean())
+        print(f"[train] warm start from {args.init_from} (std={std:.4f})")
+    else:
+        model = PPO(
+            "MlpPolicy",
+            env,
+            seed=args.seed,
+            n_steps=args.n_steps,
+            batch_size=args.batch_size,
+            gamma=args.gamma,
+            ent_coef=args.ent_coef,
+            policy_kwargs={"log_std_init": args.log_std_init},
+            tensorboard_log=str(run_dir / "tb"),
+            verbose=1,
+        )
+
+    callbacks = [
+        CheckpointCallback(
+            save_freq=max(args.checkpoint_freq // args.n_envs, 1),  # per-env 호출 기준
+            save_path=str(run_dir / "checkpoints"),
+            name_prefix=f"stage{args.stage}",
+        ),
+        RewardTermsCallback(),
+    ]
+
+    model.learn(total_timesteps=args.timesteps, callback=callbacks, progress_bar=False)
+    model.save(str(run_dir / "final_model"))
+    env.close()
+    print(f"[train] saved -> {run_dir}")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(/Users/jeongangpyo/miniconda3/envs/drones/bin/python:*)",
+      "Bash(/Users/jeongangpyo/miniconda3/envs/drones/bin/pytest:*)",
+      "Bash(caffeinate -i /Users/jeongangpyo/miniconda3/envs/drones/bin/python:*)"
+    ],
+    "ask": [
+      "Bash(rm:*)",
+      "Bash(git push:*)",
+      "Bash(pip install:*)",
+      "Bash(pip3 install:*)",
+      "Bash(conda install:*)",
+      "Bash(conda remove:*)",
+      "Bash(*pip install*)",
+      "Bash(*pip uninstall*)",
+      "Bash(*conda install*)",
+      "Bash(*rm -rf*)"
+    ]
+  }
+}

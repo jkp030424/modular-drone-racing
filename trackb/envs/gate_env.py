@@ -1,0 +1,475 @@
+"""게이트 통과 RL 환경. CTBRAviary(액션 레이어) 위에 관측·보상·통과판정·종료조건을 얹는다.
+
+보상은 MonoRace 7항 (trackb/reward/monorace.py). 항별 λ와 on/off는 YAML이고,
+커리큘럼 단계(curriculum_stage)로 프리셋을 고른다.
+
+관측은 MonoRace 20차원 구조를 그대로 따르되, 우리 액션 공간이 [c,ωx,ωy,ωz] 라 원논문과
+다르게 해석해야 하는 항이 있다. 해석은 각 필드 옆 주석에 명시한다 (미확정 사항이므로
+CLAUDE.md 관례대로 "가정" 이라고 표시).
+
+단일 드론만 지원한다 (다중 드론 레이싱은 범위 밖).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+import pybullet as p
+from gymnasium import spaces
+
+from gym_pybullet_drones.utils.enums import DroneModel, ObservationType, Physics
+
+from trackb.control.ctbr import CTBRRateControl
+from trackb.envs.ctbr_aviary import CTBRAviary
+from trackb.reward.monorace import (
+    TERM_NAMES,
+    MonoRaceReward,
+    RewardConfig,
+    RewardContext,
+    default_reward_path,
+)
+from trackb.track.track import Track, check_gate_pass, gate_crossing
+
+_OBS_DIM = 20
+
+# 구간 평균을 내는 상태 항. 나머지는 구간 내 1회만 발동하므로 그대로 더한다.
+_MEAN_TERMS = ("p_rate", "p_perc", "p_u")
+
+
+class InitPerturb(NamedTuple):
+    """에피소드 시작 상태 교란 폭. 각 성분은 ±반경(균등 분포)이다."""
+
+    pos: float = 0.5  # [m]
+    rpy: float = np.deg2rad(20.0)  # [rad] — 롤·피치·요 각각
+    vel: float = 0.5  # [m/s]
+    ang_vel: float = 1.0  # [rad/s]
+
+
+def default_track_path() -> Path:
+    return Path(__file__).resolve().parent.parent / "config" / "tracks" / "single_gate.yaml"
+
+
+class GateEnv(CTBRAviary):
+    """게이트 트랙을 도는 RL 환경. 정책 주기 분리는 PolicyRepeatWrapper로 바깥에서 씌운다."""
+
+    def __init__(
+        self,
+        drone_model: DroneModel = DroneModel.CF2X,
+        physics: Physics = Physics.PYB,
+        pyb_freq: int | None = None,
+        ctrl_freq: int | None = None,
+        gui: bool = False,
+        record: bool = False,
+        ctbr_config=None,
+        track: str | Path | Track | None = None,
+        reward: str | Path | RewardConfig | None = None,
+        curriculum_stage: int = 1,
+        init_perturb: InitPerturb | None = None,
+    ):
+        # _addObstacles (게이트 바디 생성)가 super().__init__ 안에서 호출되므로 그 전에 있어야 한다.
+        self.TRACK = track if isinstance(track, Track) else Track.from_yaml(track or default_track_path())
+        self._gate_body_ids: list[int] = []
+        self.INIT_PERTURB = init_perturb
+        # super().__init__ 안에서 _computeObs 가 불리므로 종료 플래그가 미리 있어야 한다.
+        self._collided = False
+        self._out_of_bounds = False
+        self._succeeded = False
+        self._laps = 0
+
+        self.REWARD_CONFIG = (
+            reward
+            if isinstance(reward, RewardConfig)
+            else RewardConfig.from_yaml(reward or default_reward_path(), stage=curriculum_stage)
+        )
+        self.reward_fn = MonoRaceReward(self.REWARD_CONFIG)
+
+        start_xyz = self.TRACK.start_position.reshape(1, 3)
+        start_rpy = np.array([[0.0, 0.0, self.TRACK.start_yaw]])
+
+        super().__init__(
+            drone_model=drone_model,
+            num_drones=1,
+            initial_xyzs=start_xyz,
+            initial_rpys=start_rpy,
+            physics=physics,
+            pyb_freq=pyb_freq,
+            ctrl_freq=ctrl_freq,
+            gui=gui,
+            record=record,
+            obs=ObservationType.KIN,
+            ctbr_config=ctbr_config,
+        )
+        # 보상은 각속도 루프(240Hz)가 아니라 정책 주기(48Hz)로 한 번 내보낸다. 이 값이 그 경계다.
+        # PolicyRepeatWrapper 가 자기 repeat 으로 덮어쓴다 (래퍼는 repeat 오버라이드를 허용하므로
+        # 양쪽이 각자 config 를 읽으면 불일치가 조용히 생긴다 — 단일 출처로 둔다).
+        self.policy_step_substeps = self.CTBR_CONFIG.policy_repeat
+
+    # ------------------------------------------------------------------ world
+
+    def _addObstacles(self):
+        """트랙의 게이트를 PyBullet 바디로 생성한다.
+
+        p.resetSimulation()이 매 reset()마다 월드를 통째로 지우므로(BaseAviary), 이 메서드는
+        매 에피소드 새로 불린다 — 별도 정리 없이 다시 만들기만 하면 된다.
+        """
+        self._gate_body_ids = [self._build_gate_body(gate) for gate in self.TRACK.gates]
+
+    def _build_gate_body(self, gate) -> int:
+        """정사각 프레임을 4개 박스(상/하/좌/우)로 이루어진 정적 compound body로 만든다.
+
+        박스 로컬 프레임: x=진행 방향(깊이), y/z=게이트 평면. 상/하 바는 외곽 폭(outer)
+        전체를 덮고, 좌/우 바는 내경(inner) 높이만 채워 모서리에서 겹치지 않게 한다.
+
+        깊이(frame_depth)와 정면 폭(frame_width)은 별개다. 정면 폭 0.3m 는 CLAUDE.md 확정
+        규격이지만 그걸 깊이에도 쓰면 게이트가 0.3m 두께의 터널이 돼서, 비스듬히 통과할 때
+        실물이라면 안 닿을 각도에서 프레임에 걸린다. 깊이는 얇게 따로 둔다.
+        """
+        outer, inner, fw = self.TRACK.gate_outer, self.TRACK.gate_inner, self.TRACK.gate_frame_width
+        half_outer, half_inner, half_fw = outer / 2.0, inner / 2.0, fw / 2.0
+        half_depth = self.TRACK.gate_frame_depth / 2.0
+
+        half_extents = [
+            [half_depth, half_outer, half_fw],  # 상
+            [half_depth, half_outer, half_fw],  # 하
+            [half_depth, half_fw, half_inner],  # 좌
+            [half_depth, half_fw, half_inner],  # 우
+        ]
+        offsets = [
+            [0.0, 0.0, half_inner + half_fw],
+            [0.0, 0.0, -(half_inner + half_fw)],
+            [0.0, -(half_inner + half_fw), 0.0],
+            [0.0, half_inner + half_fw, 0.0],
+        ]
+        colors = [self.TRACK.gate_color] * 4
+
+        collision_id = p.createCollisionShapeArray(
+            shapeTypes=[p.GEOM_BOX] * 4,
+            halfExtents=half_extents,
+            collisionFramePositions=offsets,
+            physicsClientId=self.CLIENT,
+        )
+        visual_id = p.createVisualShapeArray(
+            shapeTypes=[p.GEOM_BOX] * 4,
+            halfExtents=half_extents,
+            visualFramePositions=offsets,
+            rgbaColors=colors,
+            physicsClientId=self.CLIENT,
+        )
+        quat = p.getQuaternionFromEuler([gate.roll, gate.pitch, gate.yaw])
+        return p.createMultiBody(
+            baseMass=0.0,  # 정적 바디
+            baseCollisionShapeIndex=collision_id,
+            baseVisualShapeIndex=visual_id,
+            basePosition=gate.position,
+            baseOrientation=quat,
+            physicsClientId=self.CLIENT,
+        )
+
+    # ------------------------------------------------------------------ episode state
+
+    def reset(self, seed=None, options=None):
+        self._gate_idx = 0
+        self._progress_delta = 0.0
+        self._last_pass = False
+        self._pass_offset = 0.0
+        self._crashed = False
+        self._collided = False
+        self._out_of_bounds = False
+        self._succeeded = False
+        self._laps = 0
+        self._prev_action = None
+        self._delta_action = np.zeros(4)
+        self._episode_over = False
+        self._substep = 0
+        self._acc_progress = 0.0
+        self._acc_terms = dict.fromkeys(TERM_NAMES, 0.0)
+        self._last_reward_terms: dict[str, float] = {}
+        # super().reset() 안에서 _computeObs → _advance_gate_progress 가 불리므로 먼저 있어야 한다.
+        self._prev_pos = self.TRACK.start_position.copy()
+        self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
+
+        obs, info = super().reset(seed=seed, options=options)
+        if self.INIT_PERTURB is not None:
+            obs = self._perturb_initial_state()
+            # 진행량 기준을 교란이 끝난 "실제" 시작 위치로 다시 잡는다. 트랙 시작점 그대로 두면
+            # 첫 스텝 r_prog 에 교란량만큼의 가짜 점프가 실린다.
+            self._prev_pos = self.pos[0, :].copy()
+            self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
+        return obs, info
+
+    def _perturb_initial_state(self) -> np.ndarray:
+        """에피소드 시작 상태를 교란한다 (Domain Randomization의 초기 조건 축).
+
+        정지 호버에서만 출발하면 정책이 그 한 점 주변만 배운다. 게이트를 향해 기동하다 보면
+        기울어진 자세·속도를 갖고 다음 구간에 들어가므로, 학습 분포가 그 상태를 포함해야 한다.
+        실기체에서도 시작 자세·위치가 매번 정확할 수 없다.
+
+        super().reset() 이 끝난 뒤(= PyBullet 월드가 초기화된 뒤) 바디 상태만 덮어쓰고
+        캐시와 관측을 다시 만든다. BaseAviary 의 INIT_XYZS 를 건드리지 않으므로 교란이
+        에피소드 간에 누적되지 않는다.
+        """
+        pos_r, rpy_r, vel_r, ang_r = self.INIT_PERTURB
+        rng = self.np_random
+
+        pos = self.TRACK.start_position + rng.uniform(-pos_r, pos_r, 3)
+        pos[2] = max(pos[2], 0.1)  # 시작하자마자 지면에 박히면 교란이 아니라 그냥 실패다
+        rpy = np.array([0.0, 0.0, self.TRACK.start_yaw]) + rng.uniform(-rpy_r, rpy_r, 3)
+
+        p.resetBasePositionAndOrientation(
+            self.DRONE_IDS[0], pos, p.getQuaternionFromEuler(rpy), physicsClientId=self.CLIENT
+        )
+        p.resetBaseVelocity(
+            self.DRONE_IDS[0],
+            linearVelocity=rng.uniform(-vel_r, vel_r, 3),
+            angularVelocity=rng.uniform(-ang_r, ang_r, 3),
+            physicsClientId=self.CLIENT,
+        )
+        self._updateAndStoreKinematicInformation()
+        return self._build_observation().reshape(1, _OBS_DIM).astype(np.float32)
+
+    def _preprocessAction(self, action):
+        """p_Δu용 액션 변화량을 여기서 잡는다.
+
+        스텝당 정확히 한 번 불리는 지점이라 중복 계산이 없고, BaseRLAviary의 action_buffer가
+        에피소드 경계에서 비워지지 않는 문제(이전 에피소드 액션이 남는다)도 피할 수 있다.
+        PolicyRepeatWrapper 반복 구간에서는 액션이 그대로라 Δu=0 — 정책 스텝에서만 값이 생긴다.
+        """
+        curr = np.asarray(action, dtype=float).reshape(self.NUM_DRONES, 4)[0, :]
+        self._delta_action = np.zeros(4) if self._prev_action is None else curr - self._prev_action
+        self._prev_action = curr.copy()
+        return super()._preprocessAction(action)
+
+    def _advance_gate_progress(self) -> None:
+        curr_pos = self.pos[0, :].copy()
+        gate = self.TRACK.gates[self._gate_idx]
+
+        dist = float(np.linalg.norm(gate.position - curr_pos))
+        self._progress_delta = self._prev_dist - dist
+
+        self._last_pass = check_gate_pass(gate, self._prev_pos, curr_pos, self.TRACK.gate_inner)
+        crossing = gate_crossing(gate, self._prev_pos, curr_pos) if self._last_pass else None
+        self._pass_offset = float(np.hypot(*crossing)) if crossing is not None else 0.0
+
+        if self._last_pass:
+            if self._gate_idx < len(self.TRACK.gates) - 1:
+                self._gate_idx += 1
+            elif self.TRACK.loop:
+                # 순환 코스: 목표가 첫 게이트로 돌아가고 비행이 계속된다.
+                self._gate_idx = 0
+                self._laps += 1
+            else:
+                # 마지막 게이트 통과 = 과제 완료. 여기서 끝내지 않으면 목표가 사라진 채로
+                # 에피소드가 계속되고, r_prog 가 방금 지나온 게이트를 계속 가리켜 전진에
+                # 벌점을 준다 — 결국 코스 이탈 p_crash 가 성공 경로에만 확정으로 붙는다.
+                # (실측: 통과 +7.83 → 통과 후 -11.97. 호버가 통과를 이겨서 정책이 통과를
+                #  학습했다가 다시 잊었다.)
+                self._succeeded = True
+            # 목표가 바뀌면 거리 기준도 새 게이트로 옮긴다. 안 그러면 다음 스텝 r_prog 에
+            # 게이트 간 거리만큼의 가짜 점프가 실린다.
+            dist = float(np.linalg.norm(self.TRACK.gates[self._gate_idx].position - curr_pos))
+
+        self._prev_dist = dist
+        self._prev_pos = curr_pos
+
+    # ------------------------------------------------------------------ observation
+
+    def _observationSpace(self):
+        low = -np.inf * np.ones((1, _OBS_DIM))
+        high = np.inf * np.ones((1, _OBS_DIM))
+        return spaces.Box(low=low, high=high, dtype=np.float32)
+
+    def _computeObs(self):
+        # BaseAviary.step()이 obs -> reward -> terminated 순으로 부르므로, 스텝당 한 번만
+        # 필요한 상태(진행량·통과·충돌)를 여기서 갱신해두고 나머지는 읽기만 한다.
+        self._advance_gate_progress()
+        # 코스 이탈도 충돌과 똑같이 p_crash 대상이다. 벌점 없이 에피소드를 끝내는 탈출구가
+        # 되면 경계 밖으로 나가는 게 최적 정책이 된다.
+        self._collided = self._check_collision()
+        self._out_of_bounds = self._check_course_departure()
+        self._crashed = self._collided or self._out_of_bounds
+        # 에피소드가 끝나면 구간 중간이라도 보상을 내보내야 한다 (안 그러면 마지막 구간, 특히
+        # p_crash 나 r_gate 가 통째로 버려진다). _computeReward 가 _computeTerminated 보다
+        # 먼저 불리므로 여기서 미리 판정해둔다. _succeeded 도 포함해야 성공 스텝의 r_gate 가
+        # 구간 중간에 끊겨도 살아남는다.
+        self._episode_over = self._crashed or self._succeeded or self._computeTruncated()
+        return self._build_observation().reshape(1, _OBS_DIM).astype(np.float32)
+
+    def _build_observation(self) -> np.ndarray:
+        """MonoRace 20차원 구조: [p_gi(3), v_gi(3), Φ(3), Ω(3), ω(4), p_gi,gi+1(3), ψ_gi,gi+1(1)].
+
+        가정(미확정, 실측/설계 확정 시 교체):
+          - Φ: 월드 좌표계 오일러각. 카메라 업틸트 미정이라 게이트 상대 각도 대신 씀.
+          - ω(4): 실제 모터 RPM이 아니라 정책이 낸 마지막 CTBR 정규화 액션 [c,ωx,ωy,ωz].
+            CLAUDE.md 지침대로, 우리 액션 공간이 4모터 명령이 아니므로 p_u 보상항과
+            달리 관측에서는 "정책이 실제로 낸 값"을 그대로 노출한다.
+        """
+        state = self._getDroneStateVector(0)
+        pos_world, quat, rpy = state[0:3], state[3:7], state[7:10]
+        vel_world, ang_vel_world = state[10:13], state[13:16]
+
+        gate = self.TRACK.gates[self._gate_idx]
+        p_gi = gate.to_local(pos_world)
+        v_gi = gate.rotation().T @ vel_world
+        phi = rpy
+        rot = np.array(p.getMatrixFromQuaternion(quat)).reshape(3, 3)
+        omega_body = CTBRRateControl.world_to_body_rates(ang_vel_world, rot)
+        last_action = self.action_buffer[-1][0, :] if len(self.action_buffer) > 0 else np.zeros(4)
+
+        if self._gate_idx + 1 < len(self.TRACK.gates):
+            next_gate = self.TRACK.gates[self._gate_idx + 1]
+            p_next = gate.to_local(next_gate.position)
+            psi_next = np.array([_wrap_to_pi(next_gate.yaw - gate.yaw)])
+        else:
+            # 다음 게이트가 없는 경우(단일 게이트 트랙 등) 0으로 채운다.
+            p_next = np.zeros(3)
+            psi_next = np.zeros(1)
+
+        return np.concatenate([p_gi, v_gi, phi, omega_body, last_action, p_next, psi_next])
+
+    # ------------------------------------------------------------------ reward / termination
+
+    def _computeReward(self):
+        """보상은 정책 스텝(1/48s)당 한 번만 나온다. 그 사이 스텝은 0을 반환한다.
+
+        GateEnv.step()은 각속도 루프 주기(240Hz)로 도는데, 매 스텝 보상을 계산해 래퍼가
+        더하면 상태 항이 policy_repeat 배로 들어가고 λ가 rate_loop_hz에 묶인다
+        (240→480으로 바꾸면 조용히 2배). 그래서 구간 동안 모아두었다가 경계에서 합산한다.
+
+          - 상태 항(p_rate, p_perc, p_u): 구간 평균. 합이 아니라 평균이라 λ가 주기와 무관해지고,
+            끝점 샘플링과 달리 구간 중간의 급격한 기동도 놓치지 않는다.
+          - 이벤트 항(r_gate, p_offset, p_crash)과 p_Δu: 구간 내 1회만 발동하므로 그대로 합.
+            끝점 샘플링이면 구간 중간의 게이트 통과를 통째로 놓친다.
+          - r_prog: 거리차를 구간 내내 더해뒀다가 경계에서 한 번 클리핑한다.
+            CLAUDE.md 명세대로 Δt=1/48s 기준이 되고, 게이트 전환 시 재기준도 자동으로 따라온다.
+        """
+        state = self._getDroneStateVector(0)
+        rot = np.array(p.getMatrixFromQuaternion(state[3:7])).reshape(3, 3)
+
+        self._substep += 1
+        self._acc_progress += self._progress_delta
+        boundary = self._substep >= self.policy_step_substeps or self._episode_over
+
+        ctx = RewardContext(
+            progress_delta=self._acc_progress if boundary else 0.0,
+            passed=self._last_pass,
+            pass_offset=self._pass_offset,
+            body_rates=CTBRRateControl.world_to_body_rates(state[13:16], rot),
+            theta_cam=self._camera_angle_to_gate(state[0:3], rot),
+            delta_action=self._delta_action,
+            # p_u 는 각속도 채널이 아니라 CTBR 레이어가 실제로 낸 RPM에 건다 (CLAUDE.md).
+            # last_clipped_action 이 _preprocessAction 의 출력(RPM)이다.
+            motor_norm=self.last_clipped_action[0, :] / self.ctbr_ctrl[0].MAX_RPM,
+            crashed=self._crashed,
+        )
+        _, terms = self.reward_fn.compute(ctx)
+        for name, value in terms.items():
+            self._acc_terms[name] += value
+
+        if not boundary:
+            self._last_reward_terms = dict.fromkeys(TERM_NAMES, 0.0)
+            return 0.0
+
+        for name in _MEAN_TERMS:
+            self._acc_terms[name] /= self._substep
+        self._last_reward_terms = self._acc_terms
+        total = float(sum(self._acc_terms.values()))
+
+        self._substep = 0
+        self._acc_progress = 0.0
+        self._acc_terms = dict.fromkeys(TERM_NAMES, 0.0)
+        return total
+
+    def _camera_angle_to_gate(self, pos_world: np.ndarray, rot_body_to_world: np.ndarray) -> float:
+        """카메라 광축과 목표 게이트 방향 사이 각 θ_cam [rad] (p_perc 용).
+
+        광축은 동체 x축(전방)을 업틸트만큼 위로 젖힌 방향. 업틸트 각은 reward YAML 파라미터다
+        (기체 스펙 미확정 — 실측 후 교체).
+        """
+        uptilt = np.deg2rad(float(self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]))
+        axis_world = rot_body_to_world @ np.array([np.cos(uptilt), 0.0, np.sin(uptilt)])
+
+        to_gate = self.TRACK.gates[self._gate_idx].position - pos_world
+        distance = float(np.linalg.norm(to_gate))
+        if distance < 1e-9:  # 게이트 중심과 겹치면 방향이 정의되지 않는다
+            return 0.0
+        return float(np.arccos(np.clip(np.dot(axis_world, to_gate / distance), -1.0, 1.0)))
+
+    def _computeTerminated(self):
+        """성공도 terminated 다 — truncated 가 아니다.
+
+        SB3(및 gymnasium 규약)에서 truncated 는 "더 갈 수 있었는데 잘랐다"라 부트스트랩
+        V(s_T) 를 더하고, terminated 는 V(s_T)=0 으로 둔다. 마지막 게이트 통과는 과제가
+        실제로 끝난 상태라 이후 가치가 없다. 여기서 truncated 를 쓰면 비평자가 추정한
+        잔여 가치가 유령처럼 얹혀 성공 상태를 과대평가한다.
+        """
+        return self._crashed or self._succeeded
+
+    def _computeTruncated(self):
+        elapsed_sec = self.step_counter / self.PYB_FREQ
+        return elapsed_sec >= self.TRACK.max_duration_sec
+
+    def _termination_reason(self) -> str | None:
+        """종료 사유. 아직 안 끝났으면 None.
+
+        순서가 의미를 갖는다: 성공을 먼저 본다. 게이트를 통과하는 순간 프레임을 스쳐
+        충돌로도 잡히는 경우가 있는데, 내경 안으로 정방향 통과했다면 그건 성공이다.
+        """
+        if self._succeeded:
+            return "success"
+        if self._collided:
+            return "crash"
+        if self._out_of_bounds:
+            return "out_of_bounds"
+        if self._computeTruncated():
+            return "timeout"
+        return None
+
+    def _computeInfo(self):
+        info = {
+            "gate_idx": self._gate_idx,
+            "gate_passed": self._last_pass,
+            # 통과 시점의 게이트 중심 오차(m). 3단계 성공 지표다 — 통과율은 2단계에서 이미
+            # 1.00 이라 더 오르지 않고, p_offset 이 실제로 듣는지는 이 값으로만 보인다.
+            # 통과하지 않은 스텝에서는 0.0 이므로 gate_passed 가 True 인 스텝만 집계할 것.
+            "pass_offset": self._pass_offset,
+            "laps": self._laps,
+            "reward_terms": dict(self._last_reward_terms),  # 학습 곡선 로깅용 항별 분해
+        }
+        reason = self._termination_reason()
+        if reason is not None:
+            info["termination"] = reason
+        return info
+
+    def _check_collision(self) -> bool:
+        """getContactPoints 가 아니라 getClosestPoints 를 쓴다.
+
+        getContactPoints 는 직전 stepSimulation 시작 시점에 계산된 접촉을 돌려주므로,
+        한 스텝 안에 지면·프레임을 파고드는 빠른 기체는 그 스텝에서 0이 나와 한 박자 늦는다.
+        실제로 지면 추락 시 z=-0.0007 인 스텝에서 contact=0 / closest=1 이었고,
+        그 스텝에 코스 이탈로 먼저 종료돼 p_crash 가 발동하지 못했다.
+        getClosestPoints 는 현재 위치에서 즉시 계산하므로 지연이 없다.
+        """
+        drone_id = self.DRONE_IDS[0]
+        targets = [self.PLANE_ID, *self._gate_body_ids]
+        return any(
+            len(
+                p.getClosestPoints(
+                    bodyA=drone_id, bodyB=body_id, distance=0.0, physicsClientId=self.CLIENT
+                )
+            )
+            > 0
+            for body_id in targets
+        )
+
+    def _check_course_departure(self) -> bool:
+        pos = self.pos[0, :]
+        dxy = pos[0:2] - self.TRACK.start_position[0:2]
+        if np.linalg.norm(dxy) > self.TRACK.bounds_xy_radius:
+            return True
+        return not (self.TRACK.bounds_z_min <= pos[2] <= self.TRACK.bounds_z_max)
+
+
+def _wrap_to_pi(angle: float) -> float:
+    return float((angle + np.pi) % (2 * np.pi) - np.pi)

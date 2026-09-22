@@ -1,0 +1,134 @@
+"""게이트 · 트랙 정의 및 통과 판정.
+
+게이트 로컬 좌표계: yaw=pitch=roll=0 일 때 로컬 +x = 월드 +x (진행 방향).
+즉 게이트 평면은 로컬 y-z 평면이고, 드론은 로컬 x가 음수 -> 양수로 지나가야 "정방향
+통과"다. 회전 행렬은 CTBRAviary/BaseAviary와 같은 관례(p.getQuaternionFromEuler([roll,
+pitch,yaw]))를 그대로 써서 트랙 YAML의 각도 표기가 드론 자세 표기와 일치하게 한다.
+
+PyBullet 유틸(getQuaternionFromEuler/getMatrixFromQuaternion)은 물리 클라이언트 연결 없이
+동작하므로, 이 모듈은 시뮬레이터 없이도 임포트·테스트 가능하다.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pybullet as p
+import yaml
+
+
+@dataclass(frozen=True)
+class Gate:
+    """게이트 하나의 자세. 위치는 월드 좌표계 미터, 각도는 라디안."""
+
+    position: np.ndarray  # (3,)
+    yaw: float
+    pitch: float
+    roll: float
+
+    def rotation(self) -> np.ndarray:
+        """로컬->월드 회전행렬."""
+        quat = p.getQuaternionFromEuler([self.roll, self.pitch, self.yaw])
+        return np.array(p.getMatrixFromQuaternion(quat)).reshape(3, 3)
+
+    def to_local(self, point_world: np.ndarray) -> np.ndarray:
+        """월드 좌표 점 -> 이 게이트의 로컬 좌표."""
+        return self.rotation().T @ (np.asarray(point_world, dtype=float) - self.position)
+
+
+def gate_crossing(
+    gate: Gate, prev_pos_world: np.ndarray, curr_pos_world: np.ndarray
+) -> tuple[float, float] | None:
+    """정방향으로 게이트 평면을 지났으면 교차점의 평면 좌표 (y, z)를, 아니면 None.
+
+    로컬 x부호가 음->양으로 바뀐 경우만 정방향으로 본다 (양->음, 즉 역방향은 무효 —
+    앞뒤 왕복으로 보상을 긁는 정책 방지). 교차점은 두 점 사이에서 선형보간한다.
+    내경 판정은 하지 않는다 — 통과 여부는 check_gate_pass, 중심 오차(p_offset)는 이 값으로.
+    """
+    prev_local = gate.to_local(prev_pos_world)
+    curr_local = gate.to_local(curr_pos_world)
+    if not (prev_local[0] < 0.0 <= curr_local[0]):
+        return None
+
+    t = -prev_local[0] / (curr_local[0] - prev_local[0])
+    cross_y = prev_local[1] + t * (curr_local[1] - prev_local[1])
+    cross_z = prev_local[2] + t * (curr_local[2] - prev_local[2])
+    return float(cross_y), float(cross_z)
+
+
+def check_gate_pass(gate: Gate, prev_pos_world: np.ndarray, curr_pos_world: np.ndarray, inner_size: float) -> bool:
+    """한 스텝 사이 드론이 게이트를 정방향으로, 내경 안으로 지났는지 판정한다.
+
+    현재 점만 보지 않고 교차점을 보간하는 이유: 스텝 폭이 넓으면 코너 부근에서 오판정한다.
+    """
+    crossing = gate_crossing(gate, prev_pos_world, curr_pos_world)
+    if crossing is None:
+        return False
+
+    half = inner_size / 2.0
+    return bool(abs(crossing[0]) <= half and abs(crossing[1]) <= half)
+
+
+@dataclass(frozen=True)
+class Track:
+    """단일/다중 게이트 트랙. 게이트 물리 규격(gate_geometry)은 scale 대상이 아니다 —
+    CLAUDE.md에 확정된 실물 게이트 규격이라 공간만 줄이고 늘릴 뿐 게이트 자체는 그대로다.
+    """
+
+    start_position: np.ndarray  # (3,)
+    start_yaw: float
+    gates: list[Gate]
+    gate_outer: float
+    gate_inner: float
+    gate_frame_width: float
+    gate_frame_depth: float
+    gate_color: tuple[float, float, float, float]
+    bounds_xy_radius: float
+    bounds_z_min: float
+    bounds_z_max: float
+    max_duration_sec: float
+    # 닫힌 순환 코스인가. True 면 마지막 게이트를 통과해도 목표가 첫 게이트로 돌아가고
+    # 에피소드는 계속된다 (5단계 연속 비행). False 면 마지막 게이트 통과 = 과제 완료 종료.
+    loop: bool = False
+
+    @staticmethod
+    def from_yaml(path: str | Path) -> "Track":
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh)
+
+        scale = float(raw.get("scale", 1.0))
+        start = raw["start"]
+        geo = raw["gate_geometry"]
+        bounds = raw["bounds"]
+
+        gates = [
+            Gate(
+                position=scale * np.asarray(g["position"], dtype=float),
+                yaw=float(g["yaw"]),
+                pitch=float(g["pitch"]),
+                roll=float(g["roll"]),
+            )
+            for g in raw["gates"]
+        ]
+        if not gates:
+            raise ValueError("트랙에 게이트가 하나 이상 있어야 한다.")
+
+        return Track(
+            start_position=scale * np.asarray(start["position"], dtype=float),
+            start_yaw=float(start["yaw"]),
+            gates=gates,
+            gate_outer=float(geo["outer"]),
+            gate_inner=float(geo["inner"]),
+            gate_frame_width=float(geo["frame_width"]),
+            # 통과 방향 깊이. 정면 폭(frame_width)과 달리 통과 판정에는 안 쓰이고 충돌 체적만
+            # 정한다. 실물 재료 미정 — 얇은 각재 가정. (실측 후 교체)
+            gate_frame_depth=float(geo.get("frame_depth", 0.05)),
+            gate_color=tuple(geo["color"]),
+            bounds_xy_radius=scale * float(bounds["xy_radius"]),
+            bounds_z_min=float(bounds["z_min"]),
+            bounds_z_max=scale * float(bounds["z_max"]),
+            max_duration_sec=float(raw["episode"]["max_duration_sec"]),
+            loop=bool(raw["episode"].get("loop", False)),
+        )
