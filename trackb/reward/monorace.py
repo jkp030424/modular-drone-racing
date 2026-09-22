@@ -127,9 +127,13 @@ class MonoRaceReward:
 
         if t["p_perc"].enabled:
             theta_max = np.deg2rad(float(t["p_perc"].params["theta_max_deg"]))
-            excess = max(0.0, float(ctx.theta_cam) - theta_max)
-            # p_offset 과 같은 이유로 선형이다. 7항 중 제곱은 p_rate 하나뿐.
-            out["p_perc"] = -t["p_perc"].weight * excess
+            # 원식은 θ > θ_max 일 때 λ·θ — **전체 각도**다. θ_max 에서 λ·θ_max 만큼의
+            # 계단이 생긴다. 초과분(θ−θ_max)만 걸면 경계 바로 위가 사실상 공짜라
+            # (60°→61° 에서 0.0017/스텝) 정책이 임계에 눌러앉는다. p_offset 이 제곱이었을 때와
+            # 같은 실패 모드 — "목표를 살짝 벗어난 상태"에 벌점이 안 걸리는 것.
+            # 계단이므로 λ 는 초과분 형태보다 작아야 한다 (CLAUDE.md "보상 항의 함수 형태").
+            theta = float(ctx.theta_cam)
+            out["p_perc"] = -t["p_perc"].weight * theta if theta > theta_max else 0.0
 
         if t["p_delta_u"].enabled:
             thresh = np.asarray(t["p_delta_u"].params["thresh"], dtype=float)

@@ -3,9 +3,9 @@
 보상은 MonoRace 7항 (trackb/reward/monorace.py). 항별 λ와 on/off는 YAML이고,
 커리큘럼 단계(curriculum_stage)로 프리셋을 고른다.
 
-관측은 MonoRace 20차원 구조를 그대로 따르되, 우리 액션 공간이 [c,ωx,ωy,ωz] 라 원논문과
-다르게 해석해야 하는 항이 있다. 해석은 각 필드 옆 주석에 명시한다 (미확정 사항이므로
-CLAUDE.md 관례대로 "가정" 이라고 표시).
+관측은 MonoRace 20차원 구조에 카메라 업틸트 1차원을 더한 21차원이다. 우리 액션 공간이
+[c,ωx,ωy,ωz] 라 원논문과 다르게 해석해야 하는 항이 있다. 해석은 각 필드 옆 주석에 명시한다
+(미확정 사항이므로 CLAUDE.md 관례대로 "가정" 이라고 표시).
 
 단일 드론만 지원한다 (다중 드론 레이싱은 범위 밖).
 """
@@ -32,7 +32,10 @@ from trackb.reward.monorace import (
 )
 from trackb.track.track import Track, check_gate_pass, gate_crossing
 
-_OBS_DIM = 20
+# MonoRace 원식은 20차원. 21번째는 카메라 업틸트로, 의도적으로 추가한 Track B 전용 확장이다
+# (CLAUDE.md "관측"). 업틸트를 에피소드마다 랜덤화하면서 관측에 안 넣으면 p_perc 가
+# 부분관측 잡음이 된다 — 정책이 광축 방향을 알 수 없으므로.
+_OBS_DIM = 21
 
 # 구간 평균을 내는 상태 항. 나머지는 구간 내 1회만 발동하므로 그대로 더한다.
 _MEAN_TERMS = ("p_rate", "p_perc", "p_u")
@@ -84,6 +87,13 @@ class GateEnv(CTBRAviary):
             else RewardConfig.from_yaml(reward or default_reward_path(), stage=curriculum_stage)
         )
         self.reward_fn = MonoRaceReward(self.REWARD_CONFIG)
+
+        # 카메라 업틸트 범위 [rad]. YAML 은 스칼라(고정)도 [lo, hi](랜덤화)도 받는다.
+        raw = self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]
+        lo, hi = (raw, raw) if np.isscalar(raw) else (float(raw[0]), float(raw[1]))
+        self.CAMERA_UPTILT_RANGE = (np.deg2rad(float(lo)), np.deg2rad(float(hi)))
+        # super().__init__ 안에서 _computeObs 가 불리므로 미리 값이 있어야 한다. reset 에서 다시 뽑는다.
+        self._camera_uptilt = float(np.mean(self.CAMERA_UPTILT_RANGE))
 
         start_xyz = self.TRACK.start_position.reshape(1, 3)
         start_rpy = np.array([[0.0, 0.0, self.TRACK.start_yaw]])
@@ -191,6 +201,13 @@ class GateEnv(CTBRAviary):
         self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
 
         obs, info = super().reset(seed=seed, options=options)
+
+        # 업틸트는 super().reset() 이 np_random 을 시드한 **뒤**에 뽑아야 시드 재현성이 있다.
+        # 뽑고 나면 관측 21번째 차원이 바뀌므로 obs 를 다시 만든다 (교란 경로는 어차피 다시 만든다).
+        lo, hi = self.CAMERA_UPTILT_RANGE
+        self._camera_uptilt = float(self.np_random.uniform(lo, hi)) if hi > lo else float(lo)
+        obs = self._build_observation().reshape(1, _OBS_DIM).astype(np.float32)
+
         if self.INIT_PERTURB is not None:
             obs = self._perturb_initial_state()
             # 진행량 기준을 교란이 끝난 "실제" 시작 위치로 다시 잡는다. 트랙 시작점 그대로 두면
@@ -297,10 +314,12 @@ class GateEnv(CTBRAviary):
         return self._build_observation().reshape(1, _OBS_DIM).astype(np.float32)
 
     def _build_observation(self) -> np.ndarray:
-        """MonoRace 20차원 구조: [p_gi(3), v_gi(3), Φ(3), Ω(3), ω(4), p_gi,gi+1(3), ψ_gi,gi+1(1)].
+        """21차원: MonoRace 20차원 + 업틸트(1).
+
+        [p_gi(3), v_gi(3), Φ(3), Ω(3), ω(4), p_gi,gi+1(3), ψ_gi,gi+1(1), θ_uptilt(1)]
 
         가정(미확정, 실측/설계 확정 시 교체):
-          - Φ: 월드 좌표계 오일러각. 카메라 업틸트 미정이라 게이트 상대 각도 대신 씀.
+          - Φ: 월드 좌표계 오일러각. 게이트 상대 각도 대신 씀.
           - ω(4): 실제 모터 RPM이 아니라 정책이 낸 마지막 CTBR 정규화 액션 [c,ωx,ωy,ωz].
             CLAUDE.md 지침대로, 우리 액션 공간이 4모터 명령이 아니므로 p_u 보상항과
             달리 관측에서는 "정책이 실제로 낸 값"을 그대로 노출한다.
@@ -326,7 +345,11 @@ class GateEnv(CTBRAviary):
             p_next = np.zeros(3)
             psi_next = np.zeros(1)
 
-        return np.concatenate([p_gi, v_gi, phi, omega_body, last_action, p_next, psi_next])
+        # 21번째: 카메라 업틸트 [rad]. 에피소드 내내 상수이고 에피소드마다 바뀐다.
+        # 단위를 rad 로 두어 Φ(오일러각)와 같은 스케일을 유지한다.
+        uptilt = np.array([self._camera_uptilt])
+
+        return np.concatenate([p_gi, v_gi, phi, omega_body, last_action, p_next, psi_next, uptilt])
 
     # ------------------------------------------------------------------ reward / termination
 
@@ -384,10 +407,11 @@ class GateEnv(CTBRAviary):
     def _camera_angle_to_gate(self, pos_world: np.ndarray, rot_body_to_world: np.ndarray) -> float:
         """카메라 광축과 목표 게이트 방향 사이 각 θ_cam [rad] (p_perc 용).
 
-        광축은 동체 x축(전방)을 업틸트만큼 위로 젖힌 방향. 업틸트 각은 reward YAML 파라미터다
-        (기체 스펙 미확정 — 실측 후 교체).
+        광축은 동체 x축(전방)을 업틸트만큼 위로 젖힌 방향. 업틸트는 에피소드마다 뽑히며
+        (reset), 관측 21번째 차원으로 정책에도 알려준다 — 안 알려주면 같은 상태에 다른 벌점이
+        붙어 p_perc 가 부분관측 잡음이 된다. (기체 스펙 미확정 — 실측 후 범위를 좁힌다.)
         """
-        uptilt = np.deg2rad(float(self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]))
+        uptilt = self._camera_uptilt
         axis_world = rot_body_to_world @ np.array([np.cos(uptilt), 0.0, np.sin(uptilt)])
 
         to_gate = self.TRACK.gates[self._gate_idx].position - pos_world

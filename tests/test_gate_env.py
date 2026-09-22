@@ -8,11 +8,29 @@ from trackb.envs.gate_env import GateEnv, InitPerturb, default_track_path
 from trackb.envs.policy_repeat import PolicyRepeatWrapper
 
 
-def test_observation_is_20_dim_and_finite():
+def test_observation_is_21_dim_and_finite():
+    """MonoRace 20차원 + 카메라 업틸트 1차원 (Track B 전용 확장)."""
     env = GateEnv(gui=False)
     obs, _ = env.reset(seed=0)
-    assert obs.shape == (1, 20)
+    assert obs.shape == (1, 21)
     assert np.all(np.isfinite(obs))
+    env.close()
+
+
+def test_camera_uptilt_randomizes_per_episode_and_is_observable():
+    """업틸트는 에피소드마다 바뀌고 관측 마지막 차원에 그대로 실린다.
+
+    관측에 안 실리면 같은 상태에 다른 p_perc 가 붙어 부분관측 잡음이 된다.
+    """
+    env = GateEnv(gui=False, curriculum_stage=4)
+    lo, hi = env.CAMERA_UPTILT_RANGE
+    seen = []
+    for seed in range(4):
+        obs, _ = env.reset(seed=seed)
+        assert obs[0, -1] == pytest.approx(env._camera_uptilt)
+        assert lo <= env._camera_uptilt <= hi
+        seen.append(env._camera_uptilt)
+    assert len(set(seen)) > 1  # 고정값이면 랜덤화가 안 먹은 것
     env.close()
 
 

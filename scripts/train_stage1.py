@@ -140,6 +140,47 @@ def snapshot_config(run_dir: Path, args: argparse.Namespace) -> None:
     )
 
 
+def _saved_obs_dim(path: str) -> int:
+    """체크포인트가 학습된 관측 차원. env 없이 읽어야 해서 PPO.load 를 env 없이 부른다."""
+    return int(PPO.load(path, device="cpu").observation_space.shape[-1])
+
+
+def _warm_start_expanded_obs(model: PPO, path: str, old_dim: int, new_dim: int) -> None:
+    """관측 차원이 늘어난 뒤에도 이전 단계 가중치를 살린다.
+
+    4단계에서 카메라 업틸트가 21번째 차원으로 추가되면서 3단계 체크포인트(20차원)를
+    그대로는 못 싣는다. 첫 Linear 층의 입력 열만 늘어나므로, **기존 20열은 그대로 두고
+    새 열만 0 으로** 둔다. 0 이면 새 입력이 출력에 기여하지 않아 t=0 시점 정책이 3단계와
+    수치적으로 동일하다 — 랜덤 초기화하면 여기서 이미 다른 정책이라 워밍스타트가 무의미해진다.
+    학습이 돌면서 그래디언트가 이 열을 0 에서 밀어낸다 (죽은 뉴런이 아니라 입력 가중치라
+    영원히 0 에 머물지 않는다).
+
+    나머지 층은 형상이 같으므로 그대로 복사한다.
+    """
+    old_sd = PPO.load(path, device="cpu").policy.state_dict()
+    new_sd = model.policy.state_dict()
+
+    expanded = []
+    for k, new_w in new_sd.items():
+        old_w = old_sd.get(k)
+        if old_w is None:
+            raise ValueError(f"체크포인트에 없는 파라미터: {k} — 신경망 구조가 다르다")
+        if old_w.shape == new_w.shape:
+            new_sd[k] = old_w.clone()
+        elif old_w.ndim == 2 and old_w.shape[0] == new_w.shape[0] and old_w.shape[1] == old_dim:
+            w = torch.zeros_like(new_w)
+            w[:, :old_dim] = old_w
+            new_sd[k] = w
+            expanded.append(k)
+        else:
+            raise ValueError(f"확장할 수 없는 형상: {k} {tuple(old_w.shape)} -> {tuple(new_w.shape)}")
+
+    if not expanded:
+        raise ValueError(f"관측이 {old_dim}->{new_dim} 인데 확장된 입력층이 없다")
+    model.policy.load_state_dict(new_sd)
+    print(f"[train] 입력층 확장: {', '.join(expanded)}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", type=int, default=1)
@@ -182,24 +223,8 @@ def main() -> None:
         vec_env_cls=SubprocVecEnv if args.n_envs > 1 else None,
     )
 
-    if args.init_from:
-        # 관측·액션 공간은 단계가 바뀌어도 같다 (보상 항만 켜진다) — 가중치가 그대로 맞는다.
-        model = PPO.load(
-            args.init_from,
-            env=env,
-            device="cpu",
-            tensorboard_log=str(run_dir / "tb"),
-            gamma=args.gamma,
-            ent_coef=args.ent_coef,
-        )
-        model.set_random_seed(args.seed)
-        if args.reset_log_std:
-            with torch.no_grad():
-                model.policy.log_std.fill_(args.log_std_init)
-        std = float(model.policy.log_std.exp().mean())
-        print(f"[train] warm start from {args.init_from} (std={std:.4f})")
-    else:
-        model = PPO(
+    def fresh_model():
+        return PPO(
             "MlpPolicy",
             env,
             seed=args.seed,
@@ -211,6 +236,32 @@ def main() -> None:
             tensorboard_log=str(run_dir / "tb"),
             verbose=1,
         )
+
+    if args.init_from:
+        old_dim = _saved_obs_dim(args.init_from)
+        new_dim = int(env.observation_space.shape[-1])
+        if old_dim == new_dim:
+            # 보통 경로: 단계가 바뀌어도 관측이 같다 (보상 항만 켜진다) — 가중치가 그대로 맞는다.
+            model = PPO.load(
+                args.init_from,
+                env=env,
+                device="cpu",
+                tensorboard_log=str(run_dir / "tb"),
+                gamma=args.gamma,
+                ent_coef=args.ent_coef,
+            )
+        else:
+            model = fresh_model()
+            _warm_start_expanded_obs(model, args.init_from, old_dim, new_dim)
+            print(f"[train] obs {old_dim} -> {new_dim}: 입력층 확장 (새 열 0 초기화)")
+        model.set_random_seed(args.seed)
+        if args.reset_log_std:
+            with torch.no_grad():
+                model.policy.log_std.fill_(args.log_std_init)
+        std = float(model.policy.log_std.exp().mean())
+        print(f"[train] warm start from {args.init_from} (std={std:.4f})")
+    else:
+        model = fresh_model()
 
     callbacks = [
         CheckpointCallback(

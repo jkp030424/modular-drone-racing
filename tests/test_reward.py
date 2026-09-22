@@ -93,11 +93,28 @@ def test_term_shapes_match_original_formulation(reward):
 
     # 선형: 2배 입력 -> 2배
     assert ratio("p_offset", lambda d: RewardContext(passed=True, pass_offset=d), 0.1, 0.2) == pytest.approx(2.0)
-    theta_max = np.deg2rad(_params(reward, "p_perc")["theta_max_deg"])
-    assert ratio("p_perc", lambda e: RewardContext(theta_cam=theta_max + e), 0.1, 0.2) == pytest.approx(2.0)
 
     # 제곱: 2배 입력 -> 4배
     assert ratio("p_rate", lambda w: RewardContext(body_rates=np.array([w, 0, 0])), 1.0, 2.0) == pytest.approx(4.0)
+
+
+def test_p_perc_is_a_step_on_the_full_angle(reward):
+    """원식은 θ > θ_max 일 때 λ·θ — **전체 각도**다. 초과분(θ−θ_max)이 아니다.
+
+    초과분 형태면 경계 바로 위가 사실상 공짜라(60°→61°) 정책이 임계에 눌러앉는다.
+    p_offset 이 제곱이었을 때와 같은 실패 모드 — 목표를 살짝 벗어난 상태에 벌점이 안 걸린다.
+    """
+    lam = reward.cfg.terms["p_perc"].weight
+    theta_max = np.deg2rad(_params(reward, "p_perc")["theta_max_deg"])
+
+    def perc(theta):
+        return reward.compute(RewardContext(theta_cam=theta))[1]["p_perc"]
+
+    # 경계에서 λ·θ_max 만큼의 계단 (초과분 형태라면 여기서 0 에 수렴한다)
+    assert perc(theta_max - 1e-6) == 0.0
+    assert perc(theta_max + 1e-6) == pytest.approx(-lam * theta_max, abs=1e-6)
+    # 경계 위에서는 초과분이 아니라 전체 각도에 비례
+    assert perc(2 * theta_max) == pytest.approx(-lam * 2 * theta_max)
 
 
 def test_p_perc_fires_only_beyond_theta_max(reward):

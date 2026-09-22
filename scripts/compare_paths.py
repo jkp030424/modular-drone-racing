@@ -104,7 +104,11 @@ def main() -> None:
         from stable_baselines3 import PPO
 
         model = PPO.load(path, device="cpu")
-        paths[label] = lambda obs, e, _m=model: _m.predict(obs, deterministic=True)[0]
+        # 이전 단계 체크포인트는 관측 차원이 작을 수 있다 (4단계에서 업틸트가 21번째로 추가됨).
+        # 앞쪽 차원은 그대로이므로 잘라서 먹인다 — 학습 시 입력층 확장(train_stage1)의
+        # "새 열 0" 과 수치적으로 같은 동작이라 비교 기준선으로 쓸 수 있다.
+        dim = int(model.observation_space.shape[-1])
+        paths[label] = lambda obs, e, _m=model, _d=dim: _m.predict(obs[..., :_d], deterministic=True)[0]
 
     for tag, std, n in [("결정론적", 0.0, 1), (f"노이즈 std={args.std}", args.std, args.episodes)]:
         print(f"\n===== {tag} =====")
