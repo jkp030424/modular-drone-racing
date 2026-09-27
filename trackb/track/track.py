@@ -11,7 +11,7 @@ PyBullet 유틸(getQuaternionFromEuler/getMatrixFromQuaternion)은 물리 클라
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -98,6 +98,35 @@ class Track:
     # 학습 자체가 불가능해진다. 단일 게이트 트랙은 시작점이 원점이라 둘이 같아서 안 드러났다.
     # 트랙 YAML 의 bounds 주석이 전부 "원점에서 가장 먼 경로점" 기준으로 쓰여 있는 것과 맞춘다.
     bounds_center_xy: np.ndarray = field(default_factory=lambda: np.zeros(2))
+    # 게이트 방위각 랜덤화 상한 [deg]. None 이면 YAML 에 적힌 게이트를 그대로 쓴다.
+    # 4단계(선회) 전용 — with_bearing() 참고.
+    bearing_max_deg: float | None = None
+
+    def with_bearing(self, bearing_rad: float) -> "Track":
+        """0번 게이트를 시작점 기준 방위각 `bearing_rad` 로 돌린 트랙을 돌려준다.
+
+        기체 정면(start_yaw)에서 β 만큼 벌어진 곳에 게이트를 놓고, **게이트 yaw 를 2β 로**
+        준다. 2β 인 이유는 그게 단일 원호의 조건이기 때문이다 (`scripts/turn_radius.py`):
+        시작 접선이 start_yaw, 코드가 β 만큼 벌어져 있으면 그 호에서 방향은 2β 꺾이고
+        도착 접선이 start_yaw+2β 가 된다. 게이트 yaw 를 그 값으로 두면 게이트 평면이
+        경로 접선과 수직이 되어 반경 `R = d / (2 sin β)` 의 원호 하나로 통과할 수 있다.
+
+        **yaw 를 β 로 두면 안 된다.** 그러면 게이트가 코드 방향을 향해서 "시작점에서 게이트로
+        직선으로 가로지르기" 가 정답이 되고, 쿼드로터는 기수를 안 돌린 채 횡이동만으로
+        그걸 해낸다 — 선회를 학습하지 않는다.
+        """
+        base = self.gates[0]
+        d = float(np.linalg.norm(base.position[0:2] - self.start_position[0:2]))
+        heading = self.start_yaw + bearing_rad
+        pos = np.array(
+            [
+                self.start_position[0] + d * np.cos(heading),
+                self.start_position[1] + d * np.sin(heading),
+                base.position[2],
+            ]
+        )
+        turned = Gate(position=pos, yaw=self.start_yaw + 2.0 * bearing_rad, pitch=base.pitch, roll=base.roll)
+        return replace(self, gates=[turned, *self.gates[1:]])
 
     @staticmethod
     def from_yaml(path: str | Path) -> "Track":
@@ -139,4 +168,7 @@ class Track:
             loop=bool(raw["episode"].get("loop", False)),
             # 기본 원점. 트랙 3종 모두 원점 대칭으로 설계됐고 bounds 주석도 원점 기준이다.
             bounds_center_xy=scale * np.asarray(bounds.get("center", [0.0, 0.0]), dtype=float),
+            bearing_max_deg=(
+                None if raw.get("gate_bearing_max_deg") is None else float(raw["gate_bearing_max_deg"])
+            ),
         )

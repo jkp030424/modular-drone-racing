@@ -36,6 +36,7 @@ from trackb.control.ctbr import default_config_path
 from trackb.envs.gate_env import GateEnv, InitPerturb, default_track_path
 from trackb.envs.policy_repeat import PolicyRepeatWrapper
 from trackb.reward.monorace import default_reward_path
+from trackb.track.track import Track
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -97,6 +98,11 @@ class RewardTermsCallback(BaseCallback):
         self._ep_terms: dict[int, dict[str, float]] = {}
         self._ep_term_hist: dict[str, deque[float]] = {}
         self._window = window
+        # 4단계(선회) 지표. 필요한 꺾임 2β 를 yaw 가 실제로 따라갔는지의 비다.
+        # 통과율로는 안 보인다 — 쿼드로터는 기수를 고정한 채 횡이동만으로도 비스듬한 게이트를
+        # 지날 수 있어서, yaw-lock 정책과 선회 정책이 같은 통과율을 낸다. 5a 를 정체시킨 게
+        # 정확히 그 yaw-lock 이므로 이 비가 4단계의 실질 성공 지표다.
+        self._yaw_follow: deque[float] = deque(maxlen=window)
 
     def _on_step(self) -> bool:
         for idx, info in enumerate(self.locals.get("infos", [])):
@@ -114,6 +120,11 @@ class RewardTermsCallback(BaseCallback):
             if "episode" in info:  # Monitor 가 에피소드 종료 때만 넣는다
                 self._passes.append(self._ep_passes.pop(idx, 0))
                 self._laps.append(int(info.get("laps", 0)))
+                # 작은 β 는 비의 분모가 0 에 가까워 값이 발산한다. 선회라고 부를 수 있는
+                # 각도만 센다 (|β| >= 15° = circle 1번 게이트의 방위각).
+                bearing = float(info.get("gate_bearing", 0.0))
+                if abs(bearing) >= np.deg2rad(15.0):
+                    self._yaw_follow.append(float(info.get("yaw_rotation", 0.0)) / (2.0 * bearing))
                 for name, total in self._ep_terms.pop(idx, {}).items():
                     self._ep_term_hist.setdefault(name, deque(maxlen=self._window)).append(total)
                 # VecEnv 는 자동 리셋하면서 종료 스텝의 info 를 terminal_observation 과 함께
@@ -134,6 +145,8 @@ class RewardTermsCallback(BaseCallback):
                 self.logger.record("rollout/laps_per_episode", float(np.mean(self._laps)))
                 # 한 바퀴라도 완주한 에피소드 비율. 순환 트랙의 실질 성공률이다.
                 self.logger.record("rollout/lap_complete_rate", float(np.mean([l >= 1 for l in self._laps])))
+            if self._yaw_follow:
+                self.logger.record("rollout/yaw_follow_ratio", float(np.mean(self._yaw_follow)))
             if self._offsets:
                 self.logger.record("rollout/pass_offset_mean", np.mean(self._offsets))
                 self.logger.record("rollout/pass_offset_max", np.max(self._offsets))
@@ -142,6 +155,55 @@ class RewardTermsCallback(BaseCallback):
                     share = np.mean([r == reason for r in self._reasons])
                     self.logger.record(f"termination/{reason}", share)
             self._acc, self._n = {}, 0
+        return True
+
+
+class BearingCurriculumCallback(BaseCallback):
+    """4단계 선회 드릴의 게이트 방위각 범위를 **성공률에 따라** 넓힌다.
+
+    β_max=0 에서 시작한다. 그 지점의 `single_gate_turn.yaml` 은 `single_gate.yaml` 과 완전히
+    같으므로 3단계 정책이 첫 에피소드부터 정상 보상을 받는다 — 4->5 워밍스타트를 무너뜨린
+    "새 트랙에서 전 에피소드 −10(이탈)" 절벽이 없다. 범위는 거기서부터 열린다.
+
+    **스텝 기준 램프를 쓰지 않는 이유**: 학습이 뒤처지면 범위가 실력을 앞지르고, 그 순간부터
+    모든 에피소드가 실패라 그래디언트가 "움직이지 마라"로 수렴한다 (5단계 호버 붕괴와 같은
+    어트랙터). 성공률로 게이팅하면 그 상황에서 범위가 자동으로 멈춘다. 멈춘 각도 자체가
+    진단이 된다 — 어느 꺾임에서 막히는지 곡선에 그대로 남는다.
+
+    통과(`success`)만 센다. crash/out_of_bounds/timeout 은 전부 실패다.
+    """
+
+    def __init__(self, ceil_deg: float, step_deg: float = 10.0, threshold: float = 0.8, window: int = 100):
+        super().__init__()
+        self.ceil_deg = float(ceil_deg)
+        self.step_deg = float(step_deg)
+        self.threshold = float(threshold)
+        self.window = int(window)
+        self.current_deg = 0.0
+        self._outcomes: deque[bool] = deque(maxlen=window)
+
+    def _on_training_start(self) -> None:
+        self._push()
+
+    def _push(self) -> None:
+        self.training_env.env_method("set_bearing_max_deg", self.current_deg)
+
+    def _on_step(self) -> bool:
+        for info in self.locals.get("infos", []):
+            if "episode" in info and "termination" in info:
+                self._outcomes.append(info["termination"] == "success")
+
+        # 창이 다 찼을 때만 판정한다. 부분 표본으로 올리면 운 좋은 몇 판에 범위가 열린다.
+        if len(self._outcomes) == self.window and self.current_deg < self.ceil_deg:
+            if float(np.mean(self._outcomes)) >= self.threshold:
+                self.current_deg = min(self.current_deg + self.step_deg, self.ceil_deg)
+                self._push()
+                # 새 난이도의 성공률은 아직 관측되지 않았다. 창을 비워서 다음 판정이
+                # 이전 난이도의 성적으로 열리지 않게 한다.
+                self._outcomes.clear()
+                print(f"[curriculum] bearing_max -> {self.current_deg:.0f}° @ {self.num_timesteps} steps")
+
+        self.logger.record("curriculum/bearing_max_deg", self.current_deg)
         return True
 
 
@@ -301,6 +363,12 @@ def main() -> None:
         ),
         RewardTermsCallback(),
     ]
+    # 방위각 상한이 있는 트랙(4단계 선회 드릴)에서만 커리큘럼을 붙인다. 트랙 YAML 이
+    # 단일 출처라 스크립트 인자로 난이도를 따로 주지 않는다.
+    ceil_deg = Track.from_yaml(args.track).bearing_max_deg
+    if ceil_deg is not None:
+        callbacks.append(BearingCurriculumCallback(ceil_deg))
+        print(f"[train] 방위각 커리큘럼: 0° -> {ceil_deg:.0f}° (성공률 게이팅)")
 
     model.learn(total_timesteps=args.timesteps, callback=callbacks, progress_bar=False)
     model.save(str(run_dir / "final_model"))

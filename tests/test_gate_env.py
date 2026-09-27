@@ -1,5 +1,7 @@
 """GateEnv 핵심 검증: 관측 차원과 보상 적산 주기."""
 
+from pathlib import Path
+
 import numpy as np
 import pybullet as p
 import pytest
@@ -129,4 +131,82 @@ def test_stage1_reward_only_has_stage1_terms():
     terms = info["reward_terms"]
     assert terms["r_prog"] == terms["r_gate"] == terms["p_offset"] == 0.0
     assert reward == pytest.approx(sum(terms.values()))
+    env.close()
+
+
+# --- 4단계 선회 드릴 -----------------------------------------------------------
+
+_TURN_TRACK = Path(__file__).resolve().parents[1] / "trackb/config/tracks/single_gate_turn.yaml"
+
+
+def test_gate_bearing_randomizes_per_episode_within_the_current_limit():
+    """방위각은 에피소드마다 U(-limit, +limit) 에서 뽑히고, 콜백이 limit 을 넓힌다.
+
+    limit=0 이면 β=0 고정이라 트랙이 single_gate 와 같아진다 — 워밍스타트에 절벽이 없는 근거.
+    """
+    env = GateEnv(gui=False, curriculum_stage=4, track=_TURN_TRACK)
+
+    env.set_bearing_max_deg(0.0)
+    for seed in range(3):
+        env.reset(seed=seed)
+        assert env._gate_bearing == pytest.approx(0.0)
+
+    env.set_bearing_max_deg(60.0)
+    seen = []
+    for seed in range(8):
+        env.reset(seed=seed)
+        assert abs(env._gate_bearing) <= np.deg2rad(60.0) + 1e-9
+        seen.append(env._gate_bearing)
+    assert len(set(seen)) > 1  # 고정값이면 랜덤화가 안 먹은 것
+    assert min(seen) < 0.0 < max(seen)  # 좌우가 같이 나와야 한쪽으로만 도는 정책을 막는다
+    env.close()
+
+
+def test_set_bearing_max_deg_clips_to_the_track_ceiling():
+    """상한은 트랙 YAML 이 단일 출처다. 콜백이 넘겨도 그 위로는 안 올라간다."""
+    env = GateEnv(gui=False, curriculum_stage=4, track=_TURN_TRACK)
+    env.set_bearing_max_deg(1000.0)
+    assert env._bearing_max_deg == pytest.approx(env.BEARING_CEIL_DEG)
+    env.set_bearing_max_deg(-10.0)
+    assert env._bearing_max_deg == pytest.approx(0.0)
+    env.close()
+
+
+def test_bearing_resample_reanchors_progress_and_gate_bodies():
+    """게이트를 옮겼으면 r_prog 기준 거리와 PyBullet 바디도 같이 옮겨야 한다.
+
+    거리를 다시 잡지 않으면 첫 스텝에 옛 게이트 기준 progress 가 튀고, 바디를 안 지우면
+    이전 에피소드의 게이트가 남아 충돌 판정이 엉킨다 (resetSimulation 과 별개 — 한 에피소드
+    안에서 _addObstacles 를 다시 부르기 때문).
+    """
+    env = GateEnv(gui=False, curriculum_stage=4, track=_TURN_TRACK)
+    env.set_bearing_max_deg(90.0)
+    for seed in range(4):
+        env.reset(seed=seed)
+        gate = env.TRACK.gates[0].position
+        expected = float(np.linalg.norm(gate - env.pos[0, :]))
+        assert env._prev_dist == pytest.approx(expected)
+        assert len(env._gate_body_ids) == len(env.TRACK.gates)
+    env.close()
+
+
+def test_yaw_rotation_accumulates_unwrapped():
+    """yaw 총 회전량은 ±π 랩어라운드를 풀어서 누적해야 한다.
+
+    선회 학습 여부는 통과율로는 안 보인다 — 쿼드로터는 기수를 고정한 채 횡이동으로도
+    비스듬한 게이트를 지날 수 있다. 그래서 이 값이 성공 지표다 (rollout/yaw_follow_ratio).
+    """
+    env = GateEnv(gui=False, curriculum_stage=4, track=_TURN_TRACK)
+    env.reset(seed=0)
+    assert env._yaw_rotation == pytest.approx(0.0)
+    # 요 각속도만 계속 주면 누적량이 단조 증가하고 π 를 넘어서도 끊기지 않는다.
+    action = np.array([[-0.111, 0.0, 0.0, 1.0]], dtype=np.float32)
+    prev = 0.0
+    for _ in range(300):  # cf2x 요 권한이 낮아 실측 0.93 rad/s — π 를 넘으려면 이만큼 필요하다
+        _, _, term, trunc, info = env.step(action)
+        assert info["yaw_rotation"] >= prev - 1e-6
+        prev = info["yaw_rotation"]
+        if term or trunc:
+            break
+    assert prev > np.pi  # 랩어라운드에서 끊기면 여기서 못 넘는다
     env.close()

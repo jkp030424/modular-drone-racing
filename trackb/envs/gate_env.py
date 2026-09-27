@@ -88,6 +88,14 @@ class GateEnv(CTBRAviary):
         )
         self.reward_fn = MonoRaceReward(self.REWARD_CONFIG)
 
+        # 게이트 방위각 랜덤화 (4단계 선회 드릴). 트랙 YAML 의 값이 **상한**이고, 학습 중에는
+        # 콜백이 set_bearing_max_deg 로 0 에서부터 넓힌다. 콜백이 없는 평가·재생 경로에서는
+        # 상한 그대로 쓴다 (최종 난이도). None 인 트랙(나머지 전부)은 랜덤화하지 않는다.
+        self.BEARING_CEIL_DEG = self.TRACK.bearing_max_deg
+        self._bearing_max_deg = 0.0 if self.BEARING_CEIL_DEG is None else float(self.BEARING_CEIL_DEG)
+        self._gate_bearing = 0.0
+        self._base_track = self.TRACK
+
         # 카메라 업틸트 범위 [rad]. YAML 은 스칼라(고정)도 [lo, hi](랜덤화)도 받는다.
         raw = self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]
         lo, hi = (raw, raw) if np.isscalar(raw) else (float(raw[0]), float(raw[1]))
@@ -196,16 +204,24 @@ class GateEnv(CTBRAviary):
         self._acc_progress = 0.0
         self._acc_terms = dict.fromkeys(TERM_NAMES, 0.0)
         self._last_reward_terms: dict[str, float] = {}
+        # yaw 누적 회전량 [rad]. 4단계 성공 지표다 — 통과율만 보면 "기수를 안 돌린 채
+        # 횡이동으로 지나간" 정책과 "선회한" 정책이 같은 숫자로 보인다. 쿼드로터는 전자가
+        # 가능하고, 그게 5a 를 정체시킨 yaw-lock 이다. wrap 을 풀어 부호까지 누적한다.
+        self._yaw_prev = self.TRACK.start_yaw
+        self._yaw_rotation = 0.0
         # super().reset() 안에서 _computeObs → _advance_gate_progress 가 불리므로 먼저 있어야 한다.
         self._prev_pos = self.TRACK.start_position.copy()
         self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
 
         obs, info = super().reset(seed=seed, options=options)
 
-        # 업틸트는 super().reset() 이 np_random 을 시드한 **뒤**에 뽑아야 시드 재현성이 있다.
-        # 뽑고 나면 관측 21번째 차원이 바뀌므로 obs 를 다시 만든다 (교란 경로는 어차피 다시 만든다).
+        # 업틸트·게이트 방위각은 super().reset() 이 np_random 을 시드한 **뒤**에 뽑아야 시드
+        # 재현성이 있다. 둘 다 관측을 바꾸므로 뽑고 나서 obs 를 다시 만든다 (교란 경로는
+        # 어차피 다시 만든다).
         lo, hi = self.CAMERA_UPTILT_RANGE
         self._camera_uptilt = float(self.np_random.uniform(lo, hi)) if hi > lo else float(lo)
+        if self.BEARING_CEIL_DEG is not None:
+            self._resample_gate_bearing()
         obs = self._build_observation().reshape(1, _OBS_DIM).astype(np.float32)
 
         if self.INIT_PERTURB is not None:
@@ -215,6 +231,34 @@ class GateEnv(CTBRAviary):
             self._prev_pos = self.pos[0, :].copy()
             self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
         return obs, info
+
+    def set_bearing_max_deg(self, value: float) -> None:
+        """방위각 랜덤화 범위를 넓힌다 (학습 콜백이 SubprocVecEnv.env_method 로 호출).
+
+        트랙 YAML 의 상한을 넘지 않는다. 상한이 없는 트랙에서는 아무 일도 하지 않으므로
+        콜백이 트랙 종류를 몰라도 무해하게 부를 수 있다.
+        """
+        if self.BEARING_CEIL_DEG is None:
+            return
+        self._bearing_max_deg = float(np.clip(value, 0.0, self.BEARING_CEIL_DEG))
+
+    def _resample_gate_bearing(self) -> None:
+        """게이트를 U(-β_max, +β_max) 에서 뽑은 방위각으로 옮긴다.
+
+        PyBullet 바디는 resetSimulation 이후 _addObstacles 가 **이전** 트랙으로 이미 만들어
+        놓았으므로 지우고 다시 만든다. 목표 게이트가 옮겨졌으니 r_prog 의 거리 기준도 다시
+        잡는다 — 안 그러면 첫 스텝에 게이트 이동량만큼의 가짜 점프가 실린다.
+        """
+        limit = np.deg2rad(self._bearing_max_deg)
+        self._gate_bearing = float(self.np_random.uniform(-limit, limit)) if limit > 0.0 else 0.0
+        self.TRACK = self._base_track.with_bearing(self._gate_bearing)
+
+        for body_id in self._gate_body_ids:
+            p.removeBody(body_id, physicsClientId=self.CLIENT)
+        self._addObstacles()
+
+        self._prev_pos = self.pos[0, :].copy()
+        self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
 
     def _perturb_initial_state(self) -> np.ndarray:
         """에피소드 시작 상태를 교란한다 (Domain Randomization의 초기 조건 축).
@@ -259,6 +303,10 @@ class GateEnv(CTBRAviary):
         return super()._preprocessAction(action)
 
     def _advance_gate_progress(self) -> None:
+        yaw = float(self.rpy[0, 2])
+        self._yaw_rotation += _wrap_to_pi(yaw - self._yaw_prev)
+        self._yaw_prev = yaw
+
         curr_pos = self.pos[0, :].copy()
         gate = self.TRACK.gates[self._gate_idx]
 
@@ -459,6 +507,10 @@ class GateEnv(CTBRAviary):
             # 통과하지 않은 스텝에서는 0.0 이므로 gate_passed 가 True 인 스텝만 집계할 것.
             "pass_offset": self._pass_offset,
             "laps": self._laps,
+            # 4단계(선회) 지표 한 쌍. 필요한 꺾임은 2·bearing 이고 yaw_rotation 이 그걸 따라가야
+            # 선회를 배운 것이다. 하나만 보면 안 된다 — 둘의 **비**가 지표다.
+            "gate_bearing": self._gate_bearing,
+            "yaw_rotation": self._yaw_rotation,
             "reward_terms": dict(self._last_reward_terms),  # 학습 곡선 로깅용 항별 분해
         }
         reason = self._termination_reason()

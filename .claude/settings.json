@@ -2,8 +2,32 @@
   "permissions": {
     "allow": [
       "Bash(/Users/jeongangpyo/miniconda3/envs/drones/bin/python:*)",
+      "Bash(~/miniconda3/envs/drones/bin/python:*)",
       "Bash(/Users/jeongangpyo/miniconda3/envs/drones/bin/pytest:*)",
-      "Bash(caffeinate -i /Users/jeongangpyo/miniconda3/envs/drones/bin/python:*)"
+      "Bash(~/miniconda3/envs/drones/bin/pytest:*)",
+      "Bash(caffeinate -i /Users/jeongangpyo/miniconda3/envs/drones/bin/python:*)",
+      "Bash(caffeinate -i ~/miniconda3/envs/drones/bin/python:*)",
+      "Bash(nohup caffeinate -i /Users/jeongangpyo/miniconda3/envs/drones/bin/python:*)",
+      "Bash(nohup caffeinate -i ~/miniconda3/envs/drones/bin/python:*)",
+      "Bash(ps:*)",
+      "Bash(pgrep:*)",
+      "Bash(pkill -f train_stage1:*)",
+      "Bash(cat:*)",
+      "Bash(sed -n:*)",
+      "Bash(grep:*)",
+      "Bash(ls:*)",
+      "Bash(tail:*)",
+      "Bash(head:*)",
+      "Bash(find:*)",
+      "Bash(wc:*)",
+      "Bash(cp:*)",
+      "Bash(mkdir:*)",
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)"
     ],
     "ask": [
       "Bash(rm:*)",
@@ -15,7 +39,14 @@
       "Bash(*pip install*)",
       "Bash(*pip uninstall*)",
       "Bash(*conda install*)",
-      "Bash(*rm -rf*)"
+      "Bash(*rm -rf*)",
+      "Bash(*-delete*)",
+      "Bash(*-exec rm*)",
+      "Bash(mv:*)",
+      "Bash(git reset:*)",
+      "Bash(git checkout:*)",
+      "Bash(git restore:*)",
+      "Bash(git clean:*)"
     ]
   }
 }
