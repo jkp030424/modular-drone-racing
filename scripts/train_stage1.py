@@ -64,6 +64,17 @@ class RewardTermsCallback(BaseCallback):
 
     종료 사유별 비율(success/crash/out_of_bounds/timeout)도 같이 남긴다. 통과율만 보면
     "왜 실패했는가" 가 안 보인다 — 추락과 코스 이탈은 원인도 처방도 다르다.
+
+    5단계(순환 트랙)에서 지표 세 개가 추가로 필요하다:
+      - `rollout/gate_pass_rate` (통과 1회 이상인 에피소드 비율)는 **순환 트랙에서 쓸모없다.**
+        게이트 4개를 계속 돌므로 한 개만 지나도 1.0 이 되어 즉시 포화한다. 거기서는
+        `gates_per_episode` 와 `laps_per_episode` 가 실질 지표다.
+      - 랩(한 바퀴 완주) 수. 게이트 수만 보면 "3번 게이트에서 매번 막히는" 정책과
+        "한 바퀴를 아슬아슬 돌는" 정책이 같은 숫자로 보인다.
+      - 항별 보상의 **에피소드 누적**. `reward_terms/<name>` 은 스텝 평균이라 에피소드가
+        길어지면 같은 값이 전혀 다른 총량을 뜻한다. p_Δu 는 481스텝에서 이미 −8~−10.6 로
+        p_crash(−10)와 맞먹었고, 순환 트랙은 1440스텝이라 −24~−32 가 된다. 자살 정책이
+        최적해가 되는지는 **누적**으로만 보인다 (CLAUDE.md "탐색 노이즈와 보상 구조").
     """
 
     REASONS = ("success", "crash", "out_of_bounds", "timeout")
@@ -79,11 +90,20 @@ class RewardTermsCallback(BaseCallback):
         # 통과 시점의 게이트 중심 오차. 3단계(p_offset)의 실질 성공 지표다 — 통과율은 2단계에서
         # 이미 1.00 이라 3단계에서 더 오를 곳이 없고, p_offset 이 듣는지는 이 값으로만 보인다.
         self._offsets: deque[float] = deque(maxlen=window * 2)
+        # 랩: GateEnv._laps 누적 카운터라 종료 스텝 info 의 값이 그 에피소드의 최종값이다.
+        # (통과/오프셋과 달리 이벤트가 아니라 상태라서 래퍼 구간 래치가 필요 없다.)
+        self._laps: deque[int] = deque(maxlen=window)
+        # 항별 **에피소드 누적**. 스텝 평균(_acc)과 별개로 env 별로 쌓아 종료 때 flush 한다.
+        self._ep_terms: dict[int, dict[str, float]] = {}
+        self._ep_term_hist: dict[str, deque[float]] = {}
+        self._window = window
 
     def _on_step(self) -> bool:
         for idx, info in enumerate(self.locals.get("infos", [])):
+            ep_acc = self._ep_terms.setdefault(idx, {})
             for name, value in info.get("reward_terms", {}).items():
                 self._acc[name] = self._acc.get(name, 0.0) + value
+                ep_acc[name] = ep_acc.get(name, 0.0) + value
             self._n += 1
 
             if info.get("gate_passed", False):
@@ -93,6 +113,9 @@ class RewardTermsCallback(BaseCallback):
                 self._ep_passes.setdefault(idx, 0)
             if "episode" in info:  # Monitor 가 에피소드 종료 때만 넣는다
                 self._passes.append(self._ep_passes.pop(idx, 0))
+                self._laps.append(int(info.get("laps", 0)))
+                for name, total in self._ep_terms.pop(idx, {}).items():
+                    self._ep_term_hist.setdefault(name, deque(maxlen=self._window)).append(total)
                 # VecEnv 는 자동 리셋하면서 종료 스텝의 info 를 terminal_observation 과 함께
                 # 그대로 넘겨준다. 종료 사유는 그 info 에 들어 있다.
                 if "termination" in info:
@@ -101,9 +124,16 @@ class RewardTermsCallback(BaseCallback):
         if self._n >= self.log_freq:
             for name, total in self._acc.items():
                 self.logger.record(f"reward_terms/{name}", total / self._n)
+            for name, hist in self._ep_term_hist.items():
+                if hist:
+                    self.logger.record(f"reward_terms_ep/{name}", float(np.mean(hist)))
             if self._passes:
                 self.logger.record("rollout/gate_pass_rate", np.mean([p > 0 for p in self._passes]))
                 self.logger.record("rollout/gates_per_episode", np.mean(self._passes))
+            if self._laps:
+                self.logger.record("rollout/laps_per_episode", float(np.mean(self._laps)))
+                # 한 바퀴라도 완주한 에피소드 비율. 순환 트랙의 실질 성공률이다.
+                self.logger.record("rollout/lap_complete_rate", float(np.mean([l >= 1 for l in self._laps])))
             if self._offsets:
                 self.logger.record("rollout/pass_offset_mean", np.mean(self._offsets))
                 self.logger.record("rollout/pass_offset_max", np.max(self._offsets))
