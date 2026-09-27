@@ -21,6 +21,7 @@ CLAUDE.md "종료 구조와 보상 부등호" 참고. 보상 항을 추가하거
 from __future__ import annotations
 
 import argparse
+import math
 
 import numpy as np
 
@@ -36,6 +37,7 @@ def rollout(env, act_fn, seed: int, std: float, rng: np.random.Generator) -> dic
     acc: dict[str, float] = {}
     total, steps = 0.0, 0
     reason = "timeout"
+    laps, gates = 0, 0
     offsets: list[float] = []
 
     while True:
@@ -49,12 +51,22 @@ def rollout(env, act_fn, seed: int, std: float, rng: np.random.Generator) -> dic
         for name, value in info.get("reward_terms", {}).items():
             acc[name] = acc.get(name, 0.0) + value
         if info.get("gate_passed", False):
+            gates += 1
             offsets.append(float(info.get("pass_offset", 0.0)))
         if terminated or truncated:
+            laps = int(info.get("laps", 0))
             reason = info.get("termination", "timeout")
             break
 
-    return {"total": total, "steps": steps, "reason": reason, "terms": acc, "offsets": offsets}
+    return {
+        "total": total,
+        "steps": steps,
+        "reason": reason,
+        "terms": acc,
+        "offsets": offsets,
+        "laps": laps,
+        "gates": gates,
+    }
 
 
 def scripted_paths(env: GateEnv) -> dict:
@@ -68,16 +80,96 @@ def scripted_paths(env: GateEnv) -> dict:
         # 추력 최소 -> 즉시 추락. "빨리 끝내기"가 이득인지 보는 기준선.
         return [-1.0, 0.0, 0.0, 0.0]
 
+    # 피치 레이트 부호: **+가 전진(+x_body)이다.** 실측으로 확인했다 — 호버 추력에 ω_y=±0.05
+    # 를 30스텝 주면 x=+0.168 / −0.168 로 갈린다. 아래 두 경로는 한동안 −(후진)로 되어 있어서
+    # "게이트로 기어간다/돌진한다"는 이름과 반대로 날고 있었다 (r_prog 가 −5 로 나온 이유).
     def creep(obs, e):
         # 아주 약한 전진 피치. 게이트 쪽으로 기어가며 r_prog 만 조금씩 긁는 경로
         # (2단계 첫 실험에서 워밍스타트가 수렴한 국소 최적이 정확히 이것이었다).
-        return [hover_c + 0.02, 0.0, -0.02, 0.0]
+        return [hover_c + 0.02, 0.0, 0.02, 0.0]
 
     def dive(obs, e):
         # 강한 전진 -> 게이트를 향해 돌진. 통과하거나 프레임에 박히거나 이탈한다.
-        return [hover_c + 0.25, 0.0, -0.18, 0.0]
+        # 주의: 이건 각도가 아니라 **레이트** 명령이라 계속 주면 피치가 쌓여 뒤집힌다.
+        # "무보정 상수 명령" 기준선이고, 실제 목표 행동의 기준선은 아래 '유도'다.
+        return [hover_c + 0.25, 0.0, 0.18, 0.0]
 
-    return {"호버(만기)": hover, "즉시추락": fall, "크립": creep, "돌진": dive}
+    return {"호버(만기)": hover, "즉시추락": fall, "크립": creep, "돌진": dive, "유도": guidance(env)}
+
+
+def guidance(env: GateEnv):
+    """목표 게이트를 향해 날아가는 고정 유도 법칙.
+
+    **순환 트랙에서는 이게 없으면 compare_paths 가 자기 질문에 답할 수 없다.** 호버·추락·
+    크립·돌진은 circle 에서 게이트를 한 개도 못 지나므로, "완주가 정말 최적인가" 를 물어도
+    비교 대상이 표에 없다. 게다가 loop 트랙에는 success 종료가 아예 없어서(마지막 게이트를
+    지나도 첫 게이트로 돌아간다) 기존 판정 기준 자체가 성립하지 않는다.
+
+    최적 경로가 아니라 **완주 가능한 하한**이다. 학습된 정책은 이보다 나아야 한다.
+
+    구조: 월드 xy 속도 제어 -> 목표 롤·피치 -> 각속도 P. 요는 translation 과 분리해서
+    조준점 방위만 따라간다(카메라 지향 = p_perc 용).
+
+    **요로 선회하려고 하면 안 된다 — 이게 첫 두 시도가 실패한 이유다 (실측).**
+    쿼드로터에는 방향타가 없다. 기수만 돌리면 속도 벡터는 그대로 직진한다. 실제 로그:
+    기수는 62°→154° 로 돌았는데 피치는 +1.4° 로 거의 수평이라 횡가속이 없었고, 드론은
+    출발 방향 그대로 직진해 게이트 1 의 프레임 내측(중심에서 0.71m, 내경 반폭 0.75m)에
+    스쳐 충돌했다 — 105스텝, 0게이트. 선회는 **롤로 기울여** 횡가속을 만들어야 한다.
+
+    부호는 실측으로 고정했다: ω_y = +0.05 -> 전진(+x_body), ω_x = −0.05 -> 좌(+y_body).
+    즉 목표 롤은 좌향 가속의 **음수**다. 호버 자세에서는 둘 다 안 보이니 눈으로 못 잡는다.
+
+    속도를 v_des=2.0 m/s 로 묶는 이유: 선회 반경이 v²/(g·tanφ) 라 빠르면 원 밖으로
+    밀려난다. 2 m/s · φ=20° 면 반경 1.1m 로 R=6 원 안에 들어온다.
+    조준점을 게이트 중심이 아니라 진입축 뒤 1.5m 로 두는 이유: 중심을 직접 조준하면
+    비스듬히 들어가 통과 직후 바깥으로 튀어나간다.
+
+    게인은 눈으로 맞춘 값이고 튜닝 대상이 아니다 — 기준선이라 '되기만' 하면 된다.
+    """
+    rate_max = env.CTBR_CONFIG.max_body_rate
+    # 정규화 추력 c -> 전출력 대비 비율. 고도 보정을 비율 단위로 해야 t2w 와 무관해진다.
+    hover_frac = (float(env.hover_action()[0, 0]) + 1.0) / 2.0
+    v_des, approach, g = 2.0, 1.5, 9.8
+    tilt_max = 0.35  # 목표 롤·피치 상한 [rad] ≈ 20°
+
+    def guide(obs, e):
+        pos, rpy, vel = e.pos[0], e.rpy[0], e.vel[0]
+        gate = e.TRACK.gates[e._gate_idx]
+        # 게이트 로컬 +x = 통과 방향. 멀리 있으면 진입축 뒤쪽을 조준해 정면으로 들어가게 한다.
+        axis = gate.rotation()[:, 0]
+        aim = gate.position - approach * axis
+        if float(np.dot(pos - aim, axis)) > 0.0:  # 이미 조준점을 지났으면 중심을 본다
+            aim = gate.position
+
+        d = aim[0:2] - pos[0:2]
+        dist = max(float(np.linalg.norm(d)), 1e-6)
+        # 조준점에 가까워지면 속도를 줄인다 — 안 줄이면 지나쳐서 왕복한다.
+        v_cmd = d / dist * min(v_des, 1.5 * dist)
+        a_cmd = 2.0 * (v_cmd - vel[0:2])
+        a_norm = float(np.linalg.norm(a_cmd))
+        if a_norm > 4.0:  # 횡가속 상한 [m/s²]. tilt_max 와 짝이다 (g·tan20° ≈ 3.6)
+            a_cmd = a_cmd / a_norm * 4.0
+
+        # 월드 가속 명령을 기수 기준으로 분해 -> 목표 자세. 여기서 translation 이 결정된다.
+        c, s = math.cos(rpy[2]), math.sin(rpy[2])
+        a_fwd = c * a_cmd[0] + s * a_cmd[1]
+        a_left = -s * a_cmd[0] + c * a_cmd[1]
+        pitch_des = float(np.clip(a_fwd / g, -tilt_max, tilt_max))
+        roll_des = float(np.clip(-a_left / g, -tilt_max, tilt_max))
+        wy = 8.0 * (pitch_des - rpy[1]) / rate_max[1]
+        wx = 8.0 * (roll_des - rpy[0]) / rate_max[0]
+
+        # 요는 조준점 방위만 따라간다. 선회에 기여하지 않으니 게인을 낮게 둔다(p_rate 절약).
+        bearing = math.atan2(d[1], d[0])
+        e_yaw = math.atan2(math.sin(bearing - rpy[2]), math.cos(bearing - rpy[2]))
+        wz = 3.0 * e_yaw / rate_max[2]
+
+        # 추력: 기울면 수직 성분이 cos 만큼 줄어드니 1/cos 로 되돌린다.
+        tilt = max(math.cos(rpy[0]) * math.cos(rpy[1]), 0.3)
+        frac = hover_frac / tilt + 0.15 * (gate.position[2] - pos[2]) - 0.10 * vel[2]
+        return np.clip([2.0 * frac - 1.0, wx, wy, wz], -1.0, 1.0)
+
+    return guide
 
 
 def main() -> None:
@@ -110,15 +202,18 @@ def main() -> None:
         dim = int(model.observation_space.shape[-1])
         paths[label] = lambda obs, e, _m=model, _d=dim: _m.predict(obs[..., :_d], deterministic=True)[0]
 
+    loop = bool(env.unwrapped.TRACK.loop)
     for tag, std, n in [("결정론적", 0.0, 1), (f"노이즈 std={args.std}", args.std, args.episodes)]:
         print(f"\n===== {tag} =====")
-        print(f"{'경로':<14} {'누적보상':>10} {'스텝':>6} {'종료':>14} {'중심오차':>8}   항별")
+        print(f"{'경로':<14} {'누적보상':>10} {'스텝':>6} {'게이트':>6} {'랩':>4} {'종료':>14} {'중심오차':>8}   항별")
         rows = []
         for label, fn in paths.items():
             rng = np.random.default_rng(args.seed)
             runs = [rollout(env, fn, args.seed + i, std, rng) for i in range(n)]
             total = float(np.mean([r["total"] for r in runs]))
             steps = float(np.mean([r["steps"] for r in runs]))
+            gates = float(np.mean([r["gates"] for r in runs]))
+            laps = float(np.mean([r["laps"] for r in runs]))
             reasons = {}
             for r in runs:
                 reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
@@ -129,13 +224,25 @@ def main() -> None:
             # 중심을 완벽히 통과한 것처럼 보인다.
             off = [o for r in runs for o in r["offsets"]]
             off_txt = f"{np.mean(off):>8.3f}" if off else f"{'-':>8}"
-            print(f"{label:<14} {total:>+10.2f} {steps:>6.0f} {reason:>14} {off_txt}   {detail}")
-            rows.append((label, total, reason))
+            print(
+                f"{label:<14} {total:>+10.2f} {steps:>6.0f} {gates:>6.1f} {laps:>4.1f} "
+                f"{reason:>14} {off_txt}   {detail}"
+            )
+            rows.append({"label": label, "total": total, "reason": reason, "laps": laps, "gates": gates})
 
-        best = max(rows, key=lambda r: r[1])
-        winner = "성공" if best[2] == "success" else best[2]
-        verdict = "OK" if best[2] == "success" else "!! 목표 행동이 최적이 아니다"
-        print(f"  -> 최적 경로: {best[0]} ({best[1]:+.2f}, {winner})  {verdict}")
+        best = max(rows, key=lambda r: r["total"])
+        if loop:
+            # 순환 트랙에는 success 종료가 없다 — 마지막 게이트를 지나도 첫 게이트로 돌아간다.
+            # 목표는 "완주" 이므로 판정 기준은 '가장 많이 도는 경로가 가장 높은 보상을 받는가'다.
+            most = max(rows, key=lambda r: (r["laps"], r["gates"]))
+            ok = most["laps"] >= 1.0 and best["label"] == most["label"]
+            note = f"완주 최다={most['label']}({most['laps']:.1f}랩)"
+            verdict = "OK" if ok else "!! 목표 행동(완주)이 최적이 아니다"
+            print(f"  -> 최적 보상={best['label']} ({best['total']:+.2f}) · {note}  {verdict}")
+        else:
+            winner = "성공" if best["reason"] == "success" else best["reason"]
+            verdict = "OK" if best["reason"] == "success" else "!! 목표 행동이 최적이 아니다"
+            print(f"  -> 최적 경로: {best['label']} ({best['total']:+.2f}, {winner})  {verdict}")
 
     env.close()
 
