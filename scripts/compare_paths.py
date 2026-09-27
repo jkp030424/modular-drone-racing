@@ -119,8 +119,12 @@ def guidance(env: GateEnv):
     부호는 실측으로 고정했다: ω_y = +0.05 -> 전진(+x_body), ω_x = −0.05 -> 좌(+y_body).
     즉 목표 롤은 좌향 가속의 **음수**다. 호버 자세에서는 둘 다 안 보이니 눈으로 못 잡는다.
 
-    속도를 v_des=2.0 m/s 로 묶는 이유: 선회 반경이 v²/(g·tanφ) 라 빠르면 원 밖으로
-    밀려난다. 2 m/s · φ=20° 면 반경 1.1m 로 R=6 원 안에 들어온다.
+    속도 v_des 는 **r_prog 클립의 설계 속도(4.0 m/s)에 맞춰 3.5 m/s 로 둔다.**
+    한때 2.0 으로 묶어 뒀는데(선회 반경 v²/(g·tanφ) 를 걱정해서) 그러면 기준선이 설계
+    속도보다 느려서, 1랩 분량 상한(circle_lap 672스텝)에 **기준선 자신이 못 닿는다** —
+    게이트 4개 중 2개만 지나고 timeout 이라 "완주가 최적인가"를 물을 수가 없었다.
+    선회 반경 계산(reward_monorace.yaml 참고)으로는 circle 의 r=4.24m 를 3.5 m/s 로 도는 데
+    16.4° 뱅크면 되고, 이는 75% 추력 여유(53.7°) 한참 안쪽이다. 걱정이 과했다.
     조준점을 게이트 중심이 아니라 진입축 뒤 1.5m 로 두는 이유: 중심을 직접 조준하면
     비스듬히 들어가 통과 직후 바깥으로 튀어나간다.
 
@@ -129,7 +133,7 @@ def guidance(env: GateEnv):
     rate_max = env.CTBR_CONFIG.max_body_rate
     # 정규화 추력 c -> 전출력 대비 비율. 고도 보정을 비율 단위로 해야 t2w 와 무관해진다.
     hover_frac = (float(env.hover_action()[0, 0]) + 1.0) / 2.0
-    v_des, approach, g = 2.0, 1.5, 9.8
+    v_des, approach, g = 3.5, 1.5, 9.8
     tilt_max = 0.35  # 목표 롤·피치 상한 [rad] ≈ 20°
 
     def guide(obs, e):
@@ -143,8 +147,11 @@ def guidance(env: GateEnv):
 
         d = aim[0:2] - pos[0:2]
         dist = max(float(np.linalg.norm(d)), 1e-6)
-        # 조준점에 가까워지면 속도를 줄인다 — 안 줄이면 지나쳐서 왕복한다.
-        v_cmd = d / dist * min(v_des, 1.5 * dist)
+        # 조준점은 통과점이지 정지점이 아니라 감속이 거의 필요 없다. 다만 0 으로 두면
+        # 조준점을 빠르게 지나쳐 게이트 중심으로 급선회하다 프레임에 박는다 (실측: 232스텝,
+        # 1게이트, 중심오차 0.496). 아주 가까울 때만 줄인다 — 계수 2.5 면 1.4m 밖에서는
+        # v_des 가 그대로 나간다. (계수 1.5 는 게이트마다 감속·재가속해 평균 2.04 m/s 였다.)
+        v_cmd = d / dist * min(v_des, 2.5 * dist)
         a_cmd = 2.0 * (v_cmd - vel[0:2])
         a_norm = float(np.linalg.norm(a_cmd))
         if a_norm > 4.0:  # 횡가속 상한 [m/s²]. tilt_max 와 짝이다 (g·tan20° ≈ 3.6)
