@@ -489,7 +489,9 @@ class GateEnv(CTBRAviary):
 
     def _check_course_departure(self) -> bool:
         pos = self.pos[0, :]
-        dxy = pos[0:2] - self.TRACK.start_position[0:2]
+        # 중심은 시작점이 아니라 **트랙 중심**이다 (Track.bounds_center_xy 주석 참고).
+        # 시작점 기준이면 circle 의 반대편 게이트가 경계 밖이라 한 바퀴를 못 돈다.
+        dxy = pos[0:2] - self.TRACK.bounds_center_xy
         if np.linalg.norm(dxy) > self.TRACK.bounds_xy_radius:
             return True
         return not (self.TRACK.bounds_z_min <= pos[2] <= self.TRACK.bounds_z_max)

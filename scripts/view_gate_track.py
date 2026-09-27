@@ -5,8 +5,9 @@
 
 사용:
     python scripts/view_gate_track.py
-    python scripts/view_gate_track.py --track skydreamer_figure8_tilted --duration 20
-    python scripts/view_gate_track.py --track skydreamer_ellipse --follow
+    python scripts/view_gate_track.py --track figure8 --duration 20
+    python scripts/view_gate_track.py --track circle --follow
+    python scripts/view_gate_track.py --track kidney --front --path   # 논문 Figure 3 과 같은 시점
     python scripts/view_gate_track.py --list
 """
 
@@ -15,7 +16,7 @@ import time
 from pathlib import Path
 
 from trackb.envs.gate_env import GateEnv, default_track_path
-from trackb.viz import follow_drone, frame_track, hide_debug_panels
+from trackb.viz import draw_gate_path, follow_drone, frame_track, frame_track_front, hide_debug_panels
 
 TRACK_DIR = default_track_path().parent
 
@@ -40,6 +41,9 @@ def main():
     parser.add_argument("--list", action="store_true", help="사용 가능한 트랙 목록만 출력")
     parser.add_argument("--follow", action="store_true", help="드론 추적 카메라 (기본: 트랙 전체 고정)")
     parser.add_argument("--follow-distance", type=float, default=2.5, help="추적 카메라 거리 [m]")
+    parser.add_argument("--path", action="store_true", help="게이트를 통과 순서대로 잇는 경로 선을 그린다")
+    parser.add_argument("--front", action="store_true", help="정면에서 약간 내려다보는 카메라 (목표 그림과 같은 시점)")
+    parser.add_argument("--front-pitch", type=float, default=-12.0, help="--front 카메라 내림각 [deg]")
     args = parser.parse_args()
 
     if args.list:
@@ -51,7 +55,10 @@ def main():
     env = GateEnv(gui=True, track=track)
     env.reset(seed=0)
     hide_debug_panels(env)
-    frame_track(env)
+    if args.path:
+        draw_gate_path(env)
+    set_camera = (lambda: frame_track_front(env, pitch=args.front_pitch)) if args.front else (lambda: frame_track(env))
+    set_camera()
     print(f"[view_gate_track] {track.name}: 게이트 {len(env.TRACK.gates)}개")
 
     n_steps = int(args.duration * env.CTRL_FREQ)
@@ -64,7 +71,7 @@ def main():
             print(f"[view_gate_track] step {i}: 종료 (info={info}), reset")
             env.reset(seed=0)
             if not args.follow:
-                frame_track(env)
+                set_camera()
 
     env.close()
 

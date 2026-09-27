@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import time
+from collections import Counter
 
 import numpy as np
 from stable_baselines3 import PPO
@@ -21,12 +22,22 @@ from trackb.envs.gate_env import GateEnv, InitPerturb, default_track_path
 from trackb.envs.policy_repeat import PolicyRepeatWrapper
 from trackb.viz import follow_drone, frame_track, hide_debug_panels
 
+# GateEnv._termination_reason 의 사유 문자열 -> 출력용 한글.
+_REASON_KO = {
+    "success": "성공",
+    "crash": "충돌",
+    "out_of_bounds": "이탈",
+    "timeout": "만기",
+    "unknown": "미상",
+}
+
 
 def run_episode(model, env, seed: int, realtime: bool, follow: float | None = None) -> dict:
     obs, _ = env.reset(seed=seed)
     inner = env.unwrapped
     start = inner.pos[0, :].copy()
     steps, total, passes = 0, 0.0, 0
+    reason, laps = "unknown", 0
 
     if inner.GUI:
         hide_debug_panels(inner)
@@ -46,13 +57,18 @@ def run_episode(model, env, seed: int, realtime: bool, follow: float | None = No
         if realtime:
             time.sleep(1.0 / inner.CTRL_FREQ * inner.policy_step_substeps)
         if terminated or truncated:
+            laps = int(info.get("laps", 0))
+            reason = str(info.get("termination", "unknown"))
             break
 
     return {
         "steps": steps,
         "reward": total,
         "passes": passes,
-        "crashed": bool(terminated),  # truncated = 만기 생존, terminated = 추락·이탈
+        # terminated 를 추락으로 읽으면 안 된다 — 2단계 수정 이후 **성공도 terminated** 다
+        # (GateEnv._computeTerminated 주석). env 가 주는 termination 사유를 그대로 쓴다.
+        "reason": reason,
+        "laps": laps,
         "start_z": float(start[2]),
         "end_z": float(inner.pos[0, 2]),
     }
@@ -111,17 +127,21 @@ def main() -> None:
             r = results[-1]
             print(
                 f"[{label}] ep{i:<3d} steps={r['steps']:>4d} reward={r['reward']:+8.2f} "
-                f"passes={r['passes']} {'추락' if r['crashed'] else '생존'} z={r['end_z']:.2f}"
+                f"passes={r['passes']} laps={r['laps']} {_REASON_KO[r['reason']]} z={r['end_z']:.2f}"
             )
         seed += count
         env.close()
 
         n = len(results)
-        survived = sum(not r["crashed"] for r in results)
-        passed = sum(r["passes"] > 0 for r in results)
+        # 사유별로 센다. "생존율"은 순환 트랙(loop)에서 의미가 뒤집힌다 — 거기서는 성공 종료가
+        # 없고 timeout 이 정상 완주라, 추락/이탈만 따로 봐야 한다.
+        counts = Counter(r["reason"] for r in results)
+        breakdown = " · ".join(f"{_REASON_KO[k]} {v}" for k, v in counts.most_common())
+        crashes = counts["crash"] + counts["out_of_bounds"]
         print(
-            f"  └ {label}: 생존 {survived}/{n} ({100 * survived / n:.0f}%) · "
-            f"게이트 통과 {passed}/{n} ({100 * passed / n:.0f}%) · "
+            f"  └ {label}: {breakdown} (무사고 {n - crashes}/{n}, {100 * (n - crashes) / n:.0f}%) · "
+            f"평균 통과 게이트 {np.mean([r['passes'] for r in results]):.2f} · "
+            f"평균 랩 {np.mean([r['laps'] for r in results]):.2f} · "
             f"평균 길이 {np.mean([r['steps'] for r in results]):.1f} · "
             f"평균 보상 {np.mean([r['reward'] for r in results]):+.2f}\n"
         )

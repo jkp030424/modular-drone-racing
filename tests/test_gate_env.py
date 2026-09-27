@@ -88,7 +88,7 @@ def test_last_gate_pass_terminates_as_success():
 
 def test_loop_track_wraps_gate_index_instead_of_terminating():
     """순환 코스는 마지막 게이트를 지나도 안 끝나고 목표가 첫 게이트로 돌아간다."""
-    track = default_track_path().parent / "skydreamer_ellipse.yaml"
+    track = default_track_path().parent / "circle.yaml"
     env = GateEnv(gui=False, curriculum_stage=2, track=track)
     env.reset(seed=0)
     for i in range(len(env.TRACK.gates)):

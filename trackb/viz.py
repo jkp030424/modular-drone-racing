@@ -56,6 +56,67 @@ def frame_track(env, yaw: float = -50.0, pitch: float = -35.0) -> None:
     )
 
 
+def frame_track_front(env, pitch: float = -12.0) -> None:
+    """정면(-y 쪽)에서 약간 위로 내려다보는 카메라. 목표 그림과 같은 시점이다.
+
+    PyBullet 은 cameraYaw=0 일 때 카메라가 -y 에 서서 +y 를 본다. 트랙 장축이 x 라
+    이 시점에서 x 가 화면 가로, y 가 깊이가 된다 — 좌우 로브의 게이트 쌍이 앞뒤로
+    겹쳐 보이는 것도 이 시점에서만 확인할 수 있다 (위에서 내려다보면 그냥 떨어져 보인다).
+    """
+    frame_track(env, yaw=0.0, pitch=pitch)
+
+
+def draw_gate_path(env, color: tuple = (0.55, 0.15, 0.55), radius: float = 0.035) -> list[int]:
+    """게이트 중심을 통과 순서대로 잇는 경로 선. 시작점 -> 1번, 순환 코스면 마지막 -> 1번도 잇는다.
+
+    디버그 라인(addUserDebugLine)이 아니라 충돌 없는 가는 원기둥을 쓴다. 디버그 라인은
+    GUI 창에서만 보이고 getCameraImage 캡처에는 안 잡혀서, 그림과 나란히 비교할
+    스크린샷을 뽑을 수 없기 때문이다.
+
+    실제 비행 궤적이 아니라 직선 연결이다 — 게이트 배치·순서·통과 방향을 눈으로
+    확인하는 용도다.
+    """
+    track = env.TRACK
+    points = [track.start_position] + [g.position for g in track.gates]
+    if track.loop:
+        points.append(track.gates[0].position)
+
+    ids = []
+    for a, b in zip(points[:-1], points[1:]):
+        a, b = np.asarray(a, dtype=float), np.asarray(b, dtype=float)
+        seg = b - a
+        length = float(np.linalg.norm(seg))
+        if length < 1e-6:
+            continue
+        # 원기둥 기본 축은 +z 다. +z 를 seg 방향으로 보내는 최소 회전을 축-각으로 만든다.
+        axis = np.cross([0.0, 0.0, 1.0], seg / length)
+        sin_a, cos_a = float(np.linalg.norm(axis)), float(seg[2] / length)
+        if sin_a < 1e-9:  # 이미 ±z 방향
+            quat = [0.0, 0.0, 0.0, 1.0] if cos_a > 0 else [1.0, 0.0, 0.0, 0.0]
+        else:
+            angle = math.atan2(sin_a, cos_a)
+            axis = axis / sin_a
+            quat = [*(axis * math.sin(angle / 2.0)), math.cos(angle / 2.0)]
+        shape = p.createVisualShape(
+            p.GEOM_CYLINDER,
+            radius=radius,
+            length=length,
+            rgbaColor=(*color, 1.0),
+            physicsClientId=env.CLIENT,
+        )
+        ids.append(
+            p.createMultiBody(
+                baseMass=0.0,
+                baseCollisionShapeIndex=-1,
+                baseVisualShapeIndex=shape,
+                basePosition=((a + b) / 2.0).tolist(),
+                baseOrientation=quat,
+                physicsClientId=env.CLIENT,
+            )
+        )
+    return ids
+
+
 def follow_drone(env, distance: float = 2.5, yaw: float = -50.0, pitch: float = -25.0) -> None:
     """드론을 따라다니는 카메라. 매 스텝 호출한다.
 

@@ -11,7 +11,7 @@ PyBullet 유틸(getQuaternionFromEuler/getMatrixFromQuaternion)은 물리 클라
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -92,6 +92,12 @@ class Track:
     # 닫힌 순환 코스인가. True 면 마지막 게이트를 통과해도 목표가 첫 게이트로 돌아가고
     # 에피소드는 계속된다 (5단계 연속 비행). False 면 마지막 게이트 통과 = 과제 완료 종료.
     loop: bool = False
+    # 이탈 판정 원통의 중심(xy). **시작점이 아니라 트랙 중심이다.** 기본값 원점.
+    # 시작점 기준으로 재면 순환 코스에서 반대편 게이트가 경계 밖으로 나간다 — circle 은
+    # 3번 게이트가 시작점에서 11.59m 인데 R=8.0 이라, 한 바퀴를 돌기 전에 p_crash 를 맞아
+    # 학습 자체가 불가능해진다. 단일 게이트 트랙은 시작점이 원점이라 둘이 같아서 안 드러났다.
+    # 트랙 YAML 의 bounds 주석이 전부 "원점에서 가장 먼 경로점" 기준으로 쓰여 있는 것과 맞춘다.
+    bounds_center_xy: np.ndarray = field(default_factory=lambda: np.zeros(2))
 
     @staticmethod
     def from_yaml(path: str | Path) -> "Track":
@@ -131,4 +137,6 @@ class Track:
             bounds_z_max=scale * float(bounds["z_max"]),
             max_duration_sec=float(raw["episode"]["max_duration_sec"]),
             loop=bool(raw["episode"].get("loop", False)),
+            # 기본 원점. 트랙 3종 모두 원점 대칭으로 설계됐고 bounds 주석도 원점 기준이다.
+            bounds_center_xy=scale * np.asarray(bounds.get("center", [0.0, 0.0]), dtype=float),
         )
