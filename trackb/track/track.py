@@ -71,6 +71,23 @@ def check_gate_pass(gate: Gate, prev_pos_world: np.ndarray, curr_pos_world: np.n
     return bool(abs(crossing[0]) <= half and abs(crossing[1]) <= half)
 
 
+def check_gate_reverse_pass(
+    gate: Gate, prev_pos_world: np.ndarray, curr_pos_world: np.ndarray, inner_size: float
+) -> bool:
+    """내경 안으로 **역방향**(뒤 -> 앞) 지났는지. 실물 레이싱과 같이 무효 통과이고 실패다.
+
+    두 점을 바꿔 넣으면 정방향 판정과 정확히 같은 계산이다 (부호 조건이 서로의 여집합이고
+    보간은 대칭이다). 정방향 판정과 동시에 참이 되는 일은 없다.
+
+    이 판정이 필요한 이유 — **β_max=120° 는 직선의 '나가는 길'만 막았다.** 게이트 구멍을
+    역방향으로 지나쳐 되돌아 나오면 그 복귀 교차가 정방향으로 인정돼서(역주 침로와 법선
+    사이 각이 180−β < 90°) 선회 없이 통과가 성립했다. 역방향 교차를 무시하기만 하면
+    아무것도 막지 못한다 — 어차피 점수를 받는 쪽은 복귀 교차이기 때문이다.
+    CLAUDE.md "우회 경로는 하나만 넣어보면 안 된다" 3회차 항목.
+    """
+    return check_gate_pass(gate, curr_pos_world, prev_pos_world, inner_size)
+
+
 @dataclass(frozen=True)
 class Track:
     """단일/다중 게이트 트랙. 게이트 물리 규격(gate_geometry)은 scale 대상이 아니다 —

@@ -88,6 +88,60 @@ def test_last_gate_pass_terminates_as_success():
     env.close()
 
 
+def _teleport_reverse_through_gate(env, gate_idx=0):
+    """게이트 뒤 -> 앞으로 순간이동시켜 **역방향** 교차를 한 스텝에 성립시킨다."""
+    gate = env.TRACK.gates[gate_idx]
+    fwd = gate.rotation()[:, 0]
+    env._prev_pos = gate.position + 0.3 * fwd
+    p.resetBasePositionAndOrientation(
+        env.DRONE_IDS[0], gate.position - 0.3 * fwd, [0, 0, 0, 1], physicsClientId=env.CLIENT
+    )
+    env._updateAndStoreKinematicInformation()
+    env._computeObs()  # _advance_gate_progress + _crashed 갱신이 여기서 일어난다
+
+
+def test_reverse_gate_crossing_ends_the_episode_with_p_crash():
+    """역방향 교차는 실패다 — 무효 처리만으로는 3차 우회(왕복)를 막지 못한다.
+
+    "인정 안 됨" 이었을 때는 개구부를 역방향으로 지나는 것이 **무료**였고, 되돌아 나오는
+    교차가 정방향으로 인정돼서 선회 없이 통과가 성립했다 (CLAUDE.md 3회차 항목). 그래서
+    역방향 교차 자체를 종료 사유로 만들고 `p_crash` 를 물린다 — 벌점 없이 끝나면 노이즈
+    바닥을 피하는 탈출구가 되는 것은 코스 이탈과 같다.
+
+    사유를 `crash` 에 합치지 않고 따로 내보내는 것도 같이 고정한다. 이 규칙이 에피소드를
+    얼마나 먹는지 안 보이면 탐색 피해를 감시할 수 없다 (`termination/reverse_pass`).
+    """
+    env = GateEnv(gui=False, curriculum_stage=4)
+    env.reset(seed=0)
+    _teleport_reverse_through_gate(env)
+
+    assert env._reverse_pass
+    assert not env._last_pass  # 정방향으로 세어지지 않는다
+    assert env._gate_idx == 0  # 인덱스도 전진하지 않는다
+    assert not env._succeeded
+    assert env._crashed  # p_crash 대상
+    assert env._computeTerminated() is True
+    assert env._computeTruncated() is False
+    assert env._computeInfo()["termination"] == "reverse_pass"
+
+    # 종료 스텝이라 구간 중간이어도 보상이 나와야 한다 (_episode_over → boundary).
+    env._computeReward()
+    assert env._last_reward_terms["p_crash"] < 0.0, "역통과에 p_crash 가 안 걸린다"
+    env.close()
+
+
+def test_forward_pass_is_never_flagged_as_reverse():
+    """거짓 양성 검사 — 정상 통과가 역통과로 잡히면 과제가 불가능해진다."""
+    env = GateEnv(gui=False, curriculum_stage=4)
+    env.reset(seed=0)
+    _teleport_through_gate(env)
+
+    assert env._last_pass and env._succeeded
+    assert not env._reverse_pass
+    assert env._computeInfo()["termination"] == "success"
+    env.close()
+
+
 def test_loop_track_wraps_gate_index_instead_of_terminating():
     """순환 코스는 마지막 게이트를 지나도 안 끝나고 목표가 첫 게이트로 돌아간다."""
     track = default_track_path().parent / "circle.yaml"

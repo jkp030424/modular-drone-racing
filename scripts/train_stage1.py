@@ -63,7 +63,7 @@ class RewardTermsCallback(BaseCallback):
     "게이트를 실제로 지났는가" 를 구분하지 못한다. 실제로 2단계 첫 실험에서 통과율이
     1.00 -> 0.12 로 무너지는 동안 ep_rew_mean 은 -4.44 -> +0.50 으로 올랐다.
 
-    종료 사유별 비율(success/crash/out_of_bounds/timeout)도 같이 남긴다. 통과율만 보면
+    종료 사유별 비율(success/crash/out_of_bounds/reverse_pass/timeout)도 같이 남긴다. 통과율만 보면
     "왜 실패했는가" 가 안 보인다 — 추락과 코스 이탈은 원인도 처방도 다르다.
 
     5단계(순환 트랙)에서 지표 세 개가 추가로 필요하다:
@@ -78,7 +78,7 @@ class RewardTermsCallback(BaseCallback):
         최적해가 되는지는 **누적**으로만 보인다 (CLAUDE.md "탐색 노이즈와 보상 구조").
     """
 
-    REASONS = ("success", "crash", "out_of_bounds", "timeout")
+    REASONS = ("success", "crash", "out_of_bounds", "reverse_pass", "timeout")
 
     def __init__(self, log_freq: int = 1000, window: int = 100):
         super().__init__()
@@ -170,7 +170,7 @@ class BearingCurriculumCallback(BaseCallback):
     어트랙터). 성공률로 게이팅하면 그 상황에서 범위가 자동으로 멈춘다. 멈춘 각도 자체가
     진단이 된다 — 어느 꺾임에서 막히는지 곡선에 그대로 남는다.
 
-    통과(`success`)만 센다. crash/out_of_bounds/timeout 은 전부 실패다.
+    통과(`success`)만 센다. crash/out_of_bounds/reverse_pass/timeout 은 전부 실패다.
     """
 
     def __init__(self, ceil_deg: float, step_deg: float = 10.0, threshold: float = 0.8, window: int = 100):

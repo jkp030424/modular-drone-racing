@@ -30,7 +30,7 @@ from trackb.reward.monorace import (
     RewardContext,
     default_reward_path,
 )
-from trackb.track.track import Track, check_gate_pass, gate_crossing
+from trackb.track.track import Track, check_gate_pass, check_gate_reverse_pass, gate_crossing
 
 # MonoRace 원식은 20차원. 21번째는 카메라 업틸트로, 의도적으로 추가한 Track B 전용 확장이다
 # (CLAUDE.md "관측"). 업틸트를 에피소드마다 랜덤화하면서 관측에 안 넣으면 p_perc 가
@@ -78,6 +78,7 @@ class GateEnv(CTBRAviary):
         # super().__init__ 안에서 _computeObs 가 불리므로 종료 플래그가 미리 있어야 한다.
         self._collided = False
         self._out_of_bounds = False
+        self._reverse_pass = False
         self._succeeded = False
         self._laps = 0
 
@@ -195,6 +196,7 @@ class GateEnv(CTBRAviary):
         self._crashed = False
         self._collided = False
         self._out_of_bounds = False
+        self._reverse_pass = False
         self._succeeded = False
         self._laps = 0
         self._prev_action = None
@@ -317,6 +319,15 @@ class GateEnv(CTBRAviary):
         crossing = gate_crossing(gate, self._prev_pos, curr_pos) if self._last_pass else None
         self._pass_offset = float(np.hypot(*crossing)) if crossing is not None else 0.0
 
+        # 목표 게이트를 역방향으로 지나면 실패다 (실물 레이싱의 순서 규칙). **목표 게이트만**
+        # 본다 — 이미 지나온 게이트로 되돌아 들어가는 건 r_prog 손실로 알아서 벌받고,
+        # 전 게이트를 다 보면 랩 중 흔들림이 거짓 실패를 만든다. 목표만 보면 규칙이 관측
+        # (상대 좌표)만으로 판정 가능해 마르코프성도 유지된다.
+        if not self._last_pass and check_gate_reverse_pass(
+            gate, self._prev_pos, curr_pos, self.TRACK.gate_inner
+        ):
+            self._reverse_pass = True
+
         if self._last_pass:
             if self._gate_idx < len(self.TRACK.gates) - 1:
                 self._gate_idx += 1
@@ -353,7 +364,12 @@ class GateEnv(CTBRAviary):
         # 되면 경계 밖으로 나가는 게 최적 정책이 된다.
         self._collided = self._check_collision()
         self._out_of_bounds = self._check_course_departure()
-        self._crashed = self._collided or self._out_of_bounds
+        # 역방향 통과도 p_crash 대상이다. 벌점 없이 끝내면 노이즈 바닥을 피하는 탈출구가 되고
+        # (코스 이탈을 p_crash 에 넣은 것과 같은 이유), 무효 처리만 하면 애초에 막지 못한다 —
+        # 점수를 받는 쪽은 되돌아오는 교차이기 때문이다. λ 를 새로 두지 않고 p_crash 를
+        # 재사용하는 이유: 같은 종류의 종료(과제 위반으로 에피소드 끝)이고, 새 항을 두면
+        # 이전 단계 체크포인트의 보상 스케일이 바뀐다.
+        self._crashed = self._collided or self._out_of_bounds or self._reverse_pass
         # 에피소드가 끝나면 구간 중간이라도 보상을 내보내야 한다 (안 그러면 마지막 구간, 특히
         # p_crash 나 r_gate 가 통째로 버려진다). _computeReward 가 _computeTerminated 보다
         # 먼저 불리므로 여기서 미리 판정해둔다. _succeeded 도 포함해야 성공 스텝의 r_gate 가
@@ -498,6 +514,10 @@ class GateEnv(CTBRAviary):
             return "crash"
         if self._out_of_bounds:
             return "out_of_bounds"
+        # 별도 사유로 내보낸다. crash 에 합치면 이 규칙이 에피소드를 얼마나 먹는지 안 보인다 —
+        # 탐색 피해를 감시할 수 있어야 한다 (termination/reverse_pass).
+        if self._reverse_pass:
+            return "reverse_pass"
         if self._computeTruncated():
             return "timeout"
         return None

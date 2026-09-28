@@ -8,12 +8,17 @@
 의 **곱**이다. 그중 한 점(직선 × 기수정렬)만 넣는 것은 그 곱을 본 것이 아니다. 그래서 여기서는
 격자 전체를 넣는다.
 
-**두 축은 서로 다른 장치가 막는다 — 그게 이 파일의 결론이다.**
+**세 축은 서로 다른 장치가 막는다 — 그게 이 파일의 결론이다.**
   - 병진 경로: 통과 판정(기하). `check_gate_pass` 가 막는다.
   - 기수 방향: **판정으로는 막을 수 없다.** `check_gate_pass` 는 위치 두 점만 받으므로
     기수를 아예 보지 않는다. 보상(`p_slip`)이 맡는다.
+  - **통과 순서: 과제 규칙.** 3차에 나온 왕복 우회(개구부를 역방향으로 지나쳐 되돌아
+    나오면 복귀 교차가 인정된다)는 위 둘 중 어느 것도 막지 못한다 — 침로도 기수도
+    합법이고 틀린 건 **순서**뿐이다. 그래서 역방향 교차를 실패로 규정했다
+    (`check_gate_reverse_pass` + `GateEnv._reverse_pass` → `p_crash` 로 즉시 종료).
 축을 헷갈리면 처방도 틀린다 — 1차 때 "판정을 강화하자(A안)" 로 갔다가 기각한 이유다
-(실물 게이트 기준으로 횡이동 통과도 진짜 통과다).
+(실물 게이트 기준으로 횡이동 통과도 진짜 통과다). 반대로 3차의 순서 규칙은 침로에
+조건을 걸지 않으므로 그 기각 근거에 걸리지 않는다.
 """
 
 from pathlib import Path
@@ -27,7 +32,7 @@ from trackb.reward.monorace import (
     RewardContext,
     default_reward_path,
 )
-from trackb.track.track import Track, check_gate_pass
+from trackb.track.track import Track, check_gate_pass, check_gate_reverse_pass
 
 _TURN_TRACK = Path(__file__).resolve().parents[1] / "trackb/config/tracks/single_gate_turn.yaml"
 _STEP = 0.4  # 판정에 넣을 두 점의 게이트 평면 전후 간격 [m]
@@ -105,16 +110,22 @@ def test_pass_verdict_ignores_heading_entirely(track, beta_deg):
 
 
 @pytest.mark.parametrize("beta_deg", [15.0, 45.0, 75.0, 89.0, 91.0, 105.0, 120.0])
-def test_reverse_normal_course_never_passes(track, beta_deg):
-    """게이트 법선 역방향은 전 β 에서 막혀야 한다 — 앞뒤 왕복으로 보상 긁기 방지."""
-    course = _courses(track, beta_deg)[1]["후진"]
-    gate = _courses(track, beta_deg)[0]
+def test_reverse_normal_course_is_not_merely_uncredited_but_a_failure(track, beta_deg):
+    """게이트 법선 역방향은 전 β 에서 **실패**여야 한다 — 인정 안 되는 것만으로는 부족하다.
+
+    "인정 안 됨" 과 "실패" 의 차이가 3차 구멍의 전부였다. 인정만 막으면 개구부를 역방향으로
+    지나는 것이 **무료**이고, 되돌아 나오는 교차가 점수를 받는다. 그래서 역방향 교차 자체를
+    종료 사유로 만들었다 (`GateEnv._reverse_pass` → `p_crash`).
+    """
+    gate, courses = _courses(track, beta_deg)
+    course = courses["후진"]
+    two_points = gate.position - _STEP * course, gate.position + _STEP * course
     assert (
-        check_gate_pass(
-            gate, gate.position - _STEP * course, gate.position + _STEP * course, track.gate_inner
-        )
-        is False
+        check_gate_pass(gate, *two_points, track.gate_inner) is False
     ), f"β={beta_deg}°: 역방향이 통과로 인정된다"
+    assert (
+        check_gate_reverse_pass(gate, *two_points, track.gate_inner) is True
+    ), f"β={beta_deg}°: 역방향 교차가 실패로 잡히지 않는다 — 무료 통과가 남는다"
 
 
 @pytest.mark.parametrize("beta_deg", [15.0, 45.0, 75.0, 89.0, 91.0, 105.0, 120.0])
@@ -132,28 +143,82 @@ def test_in_plane_slide_only_crosses_by_float_noise(track, beta_deg):
 
 
 @pytest.mark.parametrize("beta_deg", [91.0, 100.0, 105.0, 120.0])
-def test_straight_line_is_only_blocked_outbound_the_return_leg_still_counts(track, beta_deg):
-    """**미해결 구멍 — 3차 발견.** β>90° 는 직선을 막은 게 아니라 **왕복으로 만든** 것뿐이다.
+def test_straight_line_out_and_back_is_closed_by_the_ordering_rule(track, beta_deg):
+    """**3차 구멍과 그 처방.** β>90° 는 직선을 막은 게 아니라 **왕복으로 만든** 것뿐이었다.
 
     β_max 를 120° 로 넓힌 근거는 "직선 침로가 법선과 β 만큼 벌어지므로 β>90° 면 판정이
-    막는다" 였다. 맞다 — 하지만 막히는 것은 **나가는 방향의 교차**뿐이다. 그 교차는 벌점도
-    종료도 아니고 그냥 안 세어진다. 그래서 개구부를 그대로 통과했다가 **되돌아 나오면**
-    역방향 침로가 법선과 180°−β < 90° 를 이루므로 **정방향 통과로 인정된다.**
+    막는다" 였다. 맞다 — 하지만 막히던 것은 **나가는 방향의 교차**뿐이었고, 그 교차는 벌점도
+    종료도 아니고 그냥 안 세어졌다. 그래서 개구부를 그대로 지나쳤다가 **되돌아 나오면**
+    역방향 침로가 법선과 180°−β < 90° 를 이루므로 정방향 통과로 인정됐다. 비용도 쌌다 —
+    r_prog 는 왕복 구간이 −Δ +Δ 로 상쇄되고, 필요한 yaw 회전은 2β 가 아니라 침로 β 뿐이다.
 
-    비용도 싸다. r_prog 는 목표까지 거리의 감소량이라 왕복 구간이 −Δ +Δ 로 상쇄되고,
-    필요한 yaw 회전은 2β 가 아니라 **침로 β 에 정렬하는 것뿐**이다.
+    **처방은 (ii) 역방향 교차를 실패로 처리하는 것이다** (팀 확정). 실물 레이싱에서도 게이트
+    역통과는 무효이고, 침로가 아니라 **순서**에 대한 규칙이라 sim2real 격차를 만들지 않는다.
+    아래가 그 규칙이 왕복을 끊는다는 증명이다: **나가는 구간이 이미 역방향 교차**이므로
+    에피소드가 거기서 끝나고 (`p_crash`), 점수를 받던 복귀 구간에 도달하지 못한다.
 
-    p_slip 이 이 경로를 완전히 막지는 못한다 — 기수를 진행 방향에 맞추면 나가는 구간은
-    무벌점이다(대신 그 정렬이 β 만큼의 회전이라 step 3 카메라 요구는 충족한다). 되돌아오는
-    구간만 p_perc(기수가 게이트 반대) 또는 p_slip(기수는 게이트, 후진) 중 하나를 문다.
-    **판정으로 닫을지 받아들일지는 팀 결정 사항이다** (docs/stage4_turn_findings.md 3차 진단).
-    이 테스트는 현재 성질을 고정해 둔다 — 고치면 여기가 먼저 깨진다.
+    복귀 구간 자체는 여전히 정방향 통과로 인정된다는 점도 같이 고정한다 — 규칙이 닫는 것은
+    복귀 교차의 **판정**이 아니라 그 앞의 **진입**이다. 이 구분이 흐려지면 "판정을 좁히는"
+    (i) 안과 혼동된다.
     """
     gate, courses = _courses(track, beta_deg)
     chord = courses["직선(코드)"]
     outbound = gate.position - _STEP * chord, gate.position + _STEP * chord
-    assert check_gate_pass(gate, *outbound, track.gate_inner) is False  # 나가는 길: 막힘
-    assert check_gate_pass(gate, outbound[1], outbound[0], track.gate_inner) is True  # 돌아오는 길: 인정
+
+    # 나가는 길: 정방향으로 인정되지 않고, 이제 **실패**로 잡힌다 → 여기서 에피소드가 끝난다
+    assert check_gate_pass(gate, *outbound, track.gate_inner) is False
+    assert (
+        check_gate_reverse_pass(gate, *outbound, track.gate_inner) is True
+    ), f"β={beta_deg}°: 왕복의 진입 구간이 실패로 잡히지 않는다 — 3차 구멍이 열려 있다"
+
+    # 돌아오는 길의 판정은 그대로다 (규칙이 막는 것은 진입이다). 도달할 수 없을 뿐이다.
+    assert check_gate_pass(gate, outbound[1], outbound[0], track.gate_inner) is True
+
+
+@pytest.mark.parametrize("beta_deg", [15.0, 45.0, 75.0, 89.0, 91.0, 105.0, 120.0])
+def test_ordering_rule_never_fires_on_the_intended_course(track, beta_deg):
+    """**거짓 양성 검사.** 의도한 경로(법선 정방향)가 역통과로 오판되면 과제가 불가능해진다.
+
+    정방향과 역방향은 전 β 에서 **서로 배타**여야 한다 — 부호 조건이 여집합이므로 구조적으로
+    그래야 하고, 여기서 그 성질을 고정한다. 새 실패 모드를 넣을 때 가장 무서운 건 벌점이
+    약한 게 아니라 정답 경로에 걸리는 것이다 (그러면 탐색이 아니라 과제가 망가진다).
+    """
+    gate, courses = _courses(track, beta_deg)
+    for name, course in courses.items():
+        two_points = gate.position - _STEP * course, gate.position + _STEP * course
+        fwd = check_gate_pass(gate, *two_points, track.gate_inner)
+        rev = check_gate_reverse_pass(gate, *two_points, track.gate_inner)
+        assert not (fwd and rev), f"β={beta_deg}° {name}: 정방향·역방향이 동시에 참이다"
+
+    intended = gate.position - _STEP * courses["법선(의도)"], gate.position + _STEP * courses["법선(의도)"]
+    assert (
+        check_gate_reverse_pass(gate, *intended, track.gate_inner) is False
+    ), f"β={beta_deg}°: 의도한 경로가 역통과로 오판된다"
+
+
+@pytest.mark.parametrize("beta_deg", [91.0, 105.0, 120.0])
+def test_ordering_rule_does_not_fire_outside_the_aperture(track, beta_deg):
+    """규칙은 **개구부 안**에서만 발동한다 — 프레임을 우회해 뒤로 가는 건 실패가 아니다.
+
+    이게 이 규칙의 탐색 피해가 작은 이유다. β>90° 면 시작점이 이미 게이트 평면 **뒤쪽**인데
+    (로컬 x = −d·cos β > 0), 개구부에서 d·sin β ≈ 2.9m 벗어나 있어 반폭 0.75m 밖이다.
+    즉 정상 접근(프레임 밖으로 돌아 앞으로 나오는 것)은 규칙에 걸리지 않고, 걸리려면
+    **구멍 안으로** 뒤에서 앞으로 들어가야 한다. 어차피 올바른 쪽에서 접근해야 하는
+    일방통행 문이라, 평평한 구간(기울기 0)을 새로 만들지 않는다.
+    """
+    gate, courses = _courses(track, beta_deg)
+    chord = courses["직선(코드)"]
+    start_local = gate.to_local(track.start_position)
+    assert start_local[0] > 0.0, "β>90° 면 시작점이 게이트 평면 뒤쪽이어야 한다 — 전제가 바뀌었다"
+    assert abs(start_local[1]) > track.gate_inner / 2.0, "시작점이 개구부 밖이어야 한다"
+
+    # 개구부에서 벗어난 평행 왕복(프레임 우회)은 정방향도 역방향도 아니다
+    offset = (track.gate_inner / 2.0 + 0.5) * (gate.rotation() @ np.array([0.0, 1.0, 0.0]))
+    detour = gate.position + offset - _STEP * chord, gate.position + offset + _STEP * chord
+    assert check_gate_pass(gate, *detour, track.gate_inner) is False
+    assert (
+        check_gate_reverse_pass(gate, *detour, track.gate_inner) is False
+    ), f"β={beta_deg}°: 개구부 밖 우회가 실패로 잡힌다 — 규칙이 너무 넓다"
 
 
 @pytest.mark.parametrize("beta_deg", [15.0, 45.0, 75.0, 89.0, 91.0, 105.0, 120.0])
