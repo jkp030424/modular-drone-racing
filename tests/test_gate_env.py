@@ -60,6 +60,55 @@ def test_observation_yaw_is_relative_to_the_target_gate():
     env.close()
 
 
+def test_next_gate_block_wraps_only_on_loop_tracks():
+    """관측 16~19(다음 게이트)는 **순환 트랙의 마지막 게이트에서 0번으로 되감긴다.**
+
+    되감지 않으면 마지막 게이트를 목표로 하는 동안 이 블록이 0 으로 고정되는데, 그 0 은
+    `loop: false` 에서 "다음 게이트 없음 = 여기가 결승선" 을 뜻하던 값이다. 계속 날아야
+    하는 코스에서 정반대 신호가 되고, 실측(5a 정책 · circle · 8시드)으로 랩은 완주하되
+    되감기 직후 65~72 스텝에 전부 추락했다 — 마지막 게이트를 결승선으로 알고 5.2~5.6 m/s
+    로 전력 가속한 뒤 90° 호에 진입한 결과다.
+
+    같이 고정하는 두 성질 — 둘 다 **기존 체크포인트를 지키는 조건**이다:
+      - `loop: false` 트랙에서는 무변화. 1~5a 단계가 전부 여기 해당하므로 이 변경은
+        그 체크포인트들에 대해 정확히 no-op 이다.
+      - 게이트가 하나뿐인 트랙에서 되감으면 자기 자신을 가리켜 0 이 나온다. 값은 같지만
+        의미는 "다음 게이트 없음" 이어야 하므로 되감지 않는 것으로 고정한다.
+    """
+    tracks = Path("trackb/config/tracks")
+
+    # circle: 게이트 4개가 90° 간격으로 균일 -> 되감은 값이 다른 게이트와 **같아야** 한다.
+    # 그래서 5a->5b 워밍스타트에서 이 차원이 분포 밖으로 나가지 않고, --zero-obs-dims 가
+    # 필요 없다 (오히려 쓰면 학습된 가중치를 지운다 — 4->5 때와 다른 점).
+    env = GateEnv(gui=False, curriculum_stage=5, track=tracks / "circle.yaml")
+    env.reset(seed=0)
+    assert env.TRACK.loop
+    blocks = []
+    for idx in range(len(env.TRACK.gates)):
+        env._gate_idx = idx
+        blocks.append(env._build_observation()[16:20].copy())
+    last = blocks[-1]
+    assert np.linalg.norm(last) > 1.0, "순환 트랙의 마지막 게이트가 0 으로 남았다 (되감기 안 됨)"
+    for i, block in enumerate(blocks[:-1]):
+        assert np.allclose(block, last, atol=1e-6), f"게이트 {i} 와 되감은 값이 다르다: {block} vs {last}"
+    env.close()
+
+    # circle_lap: 기하는 circle 과 같고 loop 만 false -> 마지막 게이트에서 0 이어야 한다.
+    env = GateEnv(gui=False, curriculum_stage=5, track=tracks / "circle_lap.yaml")
+    env.reset(seed=0)
+    assert not env.TRACK.loop
+    env._gate_idx = len(env.TRACK.gates) - 1
+    assert np.allclose(env._build_observation()[16:20], 0.0)
+    env.close()
+
+    # 단일 게이트 트랙: 되감으면 자기 자신이라 0 이지만, 의미상으로도 0 이어야 한다.
+    env = GateEnv(gui=False, curriculum_stage=2)
+    env.reset(seed=0)
+    assert len(env.TRACK.gates) == 1
+    assert np.allclose(env._build_observation()[16:20], 0.0)
+    env.close()
+
+
 def test_camera_uptilt_randomizes_per_episode_and_is_observable():
     """업틸트는 에피소드마다 바뀌고 관측 마지막 차원에 그대로 실린다.
 

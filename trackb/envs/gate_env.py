@@ -429,12 +429,27 @@ class GateEnv(CTBRAviary):
         omega_body = CTBRRateControl.world_to_body_rates(ang_vel_world, rot)
         last_action = self.action_buffer[-1][0, :] if len(self.action_buffer) > 0 else np.zeros(4)
 
-        if self._gate_idx + 1 < len(self.TRACK.gates):
-            next_gate = self.TRACK.gates[self._gate_idx + 1]
+        # **순환 트랙에서는 마지막 게이트의 다음이 0번 게이트다.** 되감지 않으면 마지막
+        # 게이트를 목표로 하는 동안 16~19 번이 0 으로 고정되는데, 그 0 은 `loop: false` 에서
+        # "여기가 결승선" 을 뜻하던 값이다 — 계속 날아야 하는 코스에서 정반대 신호가 된다.
+        # 실측(5a 정책 · circle · 8시드): 랩은 완주하는데 되감기 직후 65~72 스텝에 전부
+        # 추락했고, 그 구간 진입 속도가 5.2~5.6 m/s 로 5a 가 게이트 출구에서 본 최대(4.1)를
+        # 52% 넘었다 — 마지막 게이트를 결승선으로 알고 전력 가속한 결과다.
+        # 5a→5b 워밍스타트에 대해 이 변경은 **분포 밖으로 나가지 않는다**: circle 은 게이트
+        # 간격이 90° 로 균일해서 되감은 값 (6, 6, 0, π/2) 이 0~2 번 게이트에서 이미 보던
+        # 값과 정확히 같다. 그래서 `--zero-obs-dims` 가 필요 없고, 오히려 쓰면 안 된다 —
+        # 그 열은 상수 잔여값이 아니라 **이미 학습된 가중치**다 (4→5 때와 다른 점).
+        next_idx = self._gate_idx + 1
+        if next_idx >= len(self.TRACK.gates):
+            next_idx = 0 if self.TRACK.loop else -1
+        if next_idx >= 0 and next_idx != self._gate_idx:
+            next_gate = self.TRACK.gates[next_idx]
             p_next = gate.to_local(next_gate.position)
             psi_next = np.array([_wrap_to_pi(next_gate.yaw - gate.yaw)])
         else:
-            # 다음 게이트가 없는 경우(단일 게이트 트랙 등) 0으로 채운다.
+            # 다음 게이트가 없다 — 마지막 게이트(loop: false)이거나 게이트가 하나뿐인 트랙.
+            # 후자에서 되감으면 자기 자신을 가리켜 항상 0 이 되므로 결과는 같지만, 의미가
+            # "다음 게이트 없음" 인 쪽이 맞다.
             p_next = np.zeros(3)
             psi_next = np.zeros(1)
 
