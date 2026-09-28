@@ -32,6 +32,182 @@ def hide_debug_panels(env) -> None:
         p.configureDebugVisualizer(flag, 0, physicsClientId=env.CLIENT)
 
 
+def set_camera(
+    env,
+    distance: float,
+    yaw: float = -50.0,
+    pitch: float = -35.0,
+    target: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> None:
+    """카메라를 명시한 값으로 잡는다 (자동 프레이밍을 쓰지 않는 발표 영상용).
+
+    **에피소드 리셋 뒤에 다시 불러야 한다.** `BaseAviary.reset()` 이 `p.resetSimulation()`
+    을 호출하는데, 그게 카메라·디버그 패널 설정·디버그 라인을 전부 초기 상태로 되돌린다.
+    한 번만 잡아두면 첫 에피소드에서만 유지되고 두 번째부터 기본 시점으로 튄다.
+    """
+    p.resetDebugVisualizerCamera(
+        cameraDistance=distance,
+        cameraYaw=yaw,
+        cameraPitch=pitch,
+        cameraTargetPosition=list(target),
+        physicsClientId=env.CLIENT,
+    )
+
+
+def _track_corner_points(track) -> np.ndarray:
+    """화면에 들어와야 하는 점들 — 게이트 **외곽 네 모서리** + 시작점.
+
+    중심점에 반폭을 더하는 식(`frame_track`)은 축정렬 상자를 가정하므로, yaw 가 붙은
+    게이트에서 실제 모서리와 다르다. 모서리를 직접 쓰면 트랙 회전과 무관하게 정확하다.
+    """
+    half = track.gate_outer / 2.0
+    pts = [np.asarray(track.start_position, dtype=float)]
+    for g in track.gates:
+        rot, center = g.rotation(), np.asarray(g.position, dtype=float)
+        for sy in (-half, half):
+            for sz in (-half, half):
+                pts.append(center + rot[:, 1] * sy + rot[:, 2] * sz)
+    return np.array(pts)
+
+
+def _viewport_aspect(env, default: float = 4.0 / 3.0) -> float:
+    """실제 GUI 창의 가로/세로 비. 못 읽으면 PyBullet 기본 창(1024×768)으로 본다."""
+    try:
+        w, h = p.getDebugVisualizerCamera(physicsClientId=env.CLIENT)[:2]
+        if w > 0 and h > 0:
+            return float(w) / float(h)
+    except Exception:  # DIRECT 모드 등
+        pass
+    return default
+
+
+def _project_ndc(points: np.ndarray, target, distance, yaw, pitch, aspect) -> np.ndarray:
+    """PyBullet 의 뷰·투영 행렬을 그대로 써서 [x, y, w] 를 낸다 (|x|,|y| ≤ 1 이면 화면 안).
+
+    `w` 는 카메라 앞쪽 깊이다. **음수면 그 점은 카메라 뒤에 있고 x·y 의 부호가 뒤집힌다** —
+    프레이밍을 수치로 맞출 때 이 값을 안 보면 뒤에 있는 점을 "화면 중앙" 으로 읽는다.
+    """
+    view = np.array(
+        p.computeViewMatrixFromYawPitchRoll(list(target), distance, yaw, pitch, 0.0, 2)
+    ).reshape(4, 4, order="F")
+    proj = np.array(
+        p.computeProjectionMatrixFOV(_FOV_DEG, aspect, 0.1, 1000.0)
+    ).reshape(4, 4, order="F")
+    homo = np.column_stack([points, np.ones(len(points))])
+    clip = homo @ (proj @ view).T
+    return np.column_stack([clip[:, :2] / clip[:, 3:4], clip[:, 3]])
+
+
+def track_view_defaults(env, margin: float = 1.08, yaw: float = -50.0, pitch: float = -35.0) -> dict:
+    """트랙 전체가 들어오는 카메라 값 한 벌 — `set_camera` 에 그대로 넘길 수 있다.
+
+    `frame_track` 은 3D 대각을 시야각으로 나눈 **닫힌 식**이라 거리가 과하게 나온다
+    (circle_lap 22.6m → 게이트가 몇 픽셀짜리 점). 원인은 대각이 화면에 그대로 투영되지
+    않는다는 것이다 — 내려다보는 시점에서 지면 방향 길이는 눌려 보인다.
+
+    그렇다고 sin|pitch| 로 눌린 길이를 쓰는 근사도 틀렸다. **원근** 때문에 카메라에 가까운
+    쪽이 크게 잡히고, yaw 가 45°쯤이면 화면 가로를 먹는 것은 변 길이가 아니라 대각이다.
+    실측으로 NDC 가 ±1.2 까지 삐져나갔다. 그래서 닫힌 식을 버리고 **PyBullet 의 뷰·투영
+    행렬에 직접 넣어** 거리와 타깃을 수치로 맞춘다 — 트랙 모양·회전·창 비율과 무관하게
+    맞고, 카메라 한 번 잡는 비용이라 속도는 문제가 되지 않는다.
+
+    타깃도 같이 옮긴다. 바운딩박스 중심을 보면 원근 때문에 화면 중앙에 오지 않아, 위가
+    남고 아래가 잘린다 (실측 y ∈ [−1.08, +0.49]).
+    """
+    track = env.TRACK
+    points = _track_corner_points(track)
+    aspect = _viewport_aspect(env)
+
+    target = (points.min(axis=0) + points.max(axis=0)) / 2.0
+    span = float(np.linalg.norm(points.max(axis=0) - points.min(axis=0)))
+    # 넉넉히 멀리서 시작해 **당긴다**. 가까이서 시작하면 트랙 일부가 카메라 뒤로 가고,
+    # 그 점들의 NDC 부호가 뒤집혀 반복이 엉뚱한 곳으로 발산한다 (kidney·figure8 실측).
+    distance = max(3.0 * span, 1.0)
+
+    # 카메라의 화면 가로·세로 축(월드). 뷰 행렬 첫 두 행이 각각 right·up 이다.
+    view = np.array(
+        p.computeViewMatrixFromYawPitchRoll(list(target), distance, yaw, pitch, 0.0, 2)
+    ).reshape(4, 4, order="F")
+    right, up = view[0, :3], view[1, :3]
+
+    tan_half = math.tan(math.radians(_FOV_DEG) / 2.0)
+    for _ in range(200):
+        ndc = _project_ndc(points, target, distance, yaw, pitch, aspect)
+        if ndc[:, 2].min() <= 0.1:  # 카메라 뒤(또는 near 안쪽)로 들어간 점이 있다
+            distance *= 2.0
+            continue
+        lo, hi = ndc[:, :2].min(axis=0), ndc[:, :2].max(axis=0)
+        center, half = (lo + hi) / 2.0, (hi - lo) / 2.0
+        scale = max(half[0], half[1]) * margin
+        if abs(scale - 1.0) < 1e-4 and float(np.abs(center).max()) < 1e-4:
+            break
+        # NDC 중심 어긋남을 타깃 평면에서의 월드 길이로 환산해 그만큼 타깃을 민다.
+        target = target + 0.5 * (
+            right * (center[0] * distance * tan_half * aspect)
+            + up * (center[1] * distance * tan_half)
+        )
+        # NDC 크기는 거리에 **거의** 반비례한다 — 트랙 깊이가 거리에 맞먹으면 원근 때문에
+        # 그 근사가 깨지고, 한 번에 다 움직이면 왕복 진동에 빠진다 (figure8 실측: 47 → 7.4
+        # → 13.1 → 7.2 … 2-주기). 그래서 한 스텝 변화폭을 묶고 여러 번 나눠 수렴시킨다.
+        distance *= float(np.clip(scale, 0.8, 1.25))
+
+    return {
+        "distance": max(float(distance), 1.0),
+        "yaw": yaw,
+        "pitch": pitch,
+        "target": tuple(float(v) for v in target),
+    }
+
+
+class Trail:
+    """드론이 지나간 경로를 선으로 남긴다 (논문 Figure 처럼 궤적이 보이게).
+
+    `addUserDebugLine` 을 쓴다. `draw_gate_path` 가 원기둥을 쓰는 것과 반대인데, 이유는
+    개수다 — 궤적은 에피소드당 수백 점이라 그만큼의 강체를 만들면 GUI 가 느려지고
+    (발표 영상은 실시간 재생이 필요하다) 물리 엔진에도 얹힌다. 디버그 라인은 GUI 창
+    화면에는 그대로 나오므로 **화면 녹화** 용도에는 문제가 없다.
+    (`getCameraImage` 캡처에는 안 잡힌다 — 스틸컷이 필요하면 `draw_gate_path` 쪽을 쓸 것.)
+
+    리셋 때마다 `p.resetSimulation()` 이 라인을 지우므로 `clear()` 로 내부 상태도 같이
+    비운다. 안 비우면 다음 에피소드 첫 선이 이전 에피소드 끝점에서 그어진다.
+    """
+
+    def __init__(
+        self,
+        env,
+        color: tuple = (1.0, 0.25, 0.0),
+        width: float = 2.5,
+        min_dist: float = 0.02,
+    ):
+        self.env = env
+        self.color = list(color)
+        self.width = width
+        # 너무 촘촘한 점은 선이 두꺼워 보이기만 하고 개수만 늘린다. 48Hz · 5m/s 면
+        # 스텝당 0.10m 라 기본값 0.02m 는 사실상 전부 그리되 호버 구간만 뭉갠다.
+        self.min_dist = min_dist
+        self._prev: np.ndarray | None = None
+
+    def clear(self) -> None:
+        self._prev = None
+
+    def add(self, pos) -> None:
+        pos = np.asarray(pos, dtype=float)
+        if self._prev is None:
+            self._prev = pos.copy()
+            return
+        if float(np.linalg.norm(pos - self._prev)) < self.min_dist:
+            return
+        p.addUserDebugLine(
+            self._prev.tolist(),
+            pos.tolist(),
+            lineColorRGB=self.color,
+            lineWidth=self.width,
+            lifeTime=0,  # 영구 — 에피소드가 끝날 때까지 남는다
+            physicsClientId=self.env.CLIENT,
+        )
+        self._prev = pos.copy()
+
+
 def frame_track(env, yaw: float = -50.0, pitch: float = -35.0) -> None:
     """게이트와 시작점을 모두 담도록 카메라 거리·타깃을 잡는다 (고정 카메라).
 
