@@ -44,7 +44,11 @@ def rollout(env, inner, act_fn, seed: int) -> dict:
     """한 에피소드. 통과 직전 상태와 항별 누적을 모은다."""
     obs, _ = env.reset(seed=seed)
     total = 0.0
-    acc = dict.fromkeys(("p_perc", "p_rate", "p_offset", "p_delta_u", "p_u", "p_crash"), 0.0)
+    # p_slip 이 이 진단의 핵심 항이다 — 기수를 진행 방향으로 돌리게 만드는 유일한 신호이고,
+    # β_body 가 줄었는지와 부호가 맞아야 한다 (안 맞으면 다른 이유로 줄어든 것이다).
+    acc = dict.fromkeys(
+        ("p_perc", "p_slip", "p_rate", "p_offset", "p_delta_u", "p_u", "p_crash"), 0.0
+    )
     prog = 0.0
     theta_sum = 0.0
     n_over = n = 0
@@ -113,7 +117,7 @@ def table(name: str, eps: list[dict]) -> None:
     print(f"\n--- {name} ---")
     print(f"{'|β| 구간':>10} {'n':>4} {'성공':>5} {'yaw회전':>8} {'2β':>7} {'부족':>7} "
           f"{'침로변화':>9} {'β_body':>7} {'속도':>6} {'θcam':>6} {'θ>60%':>7} "
-          f"{'p_perc':>8} {'p_rate':>8} {'보상':>8}")
+          f"{'p_perc':>8} {'p_slip':>8} {'p_rate':>8} {'보상':>8}")
     for lo, hi in BUCKETS:
         g = bucket(eps, lo, hi)
         if not g:
@@ -128,6 +132,7 @@ def table(name: str, eps: list[dict]) -> None:
               f"{np.mean([e['theta_mean'] for e in g]):>6.0f} "
               f"{np.mean([e['over'] for e in g]):>6.1f}% "
               f"{np.mean([e['p_perc'] for e in g]):>8.2f} "
+              f"{np.mean([e['p_slip'] for e in g]):>8.2f} "
               f"{np.mean([e['p_rate'] for e in g]):>8.2f} "
               f"{np.mean([e['rew'] for e in g]):>8.2f}")
     print(f"{'전체':>10} {len(eps):>4} {np.mean([e['ok'] for e in eps]):>5.2f} "
@@ -139,6 +144,7 @@ def table(name: str, eps: list[dict]) -> None:
           f"{np.mean([e['theta_mean'] for e in eps]):>6.0f} "
           f"{np.mean([e['over'] for e in eps]):>6.1f}% "
           f"{np.mean([e['p_perc'] for e in eps]):>8.2f} "
+          f"{np.mean([e['p_slip'] for e in eps]):>8.2f} "
           f"{np.mean([e['p_rate'] for e in eps]):>8.2f} "
           f"{np.mean([e['rew'] for e in eps]):>8.2f}")
     print(f"{'':>10} 종료 라벨: {dict(Counter(e['term'] for e in eps))}")
