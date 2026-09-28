@@ -1,9 +1,12 @@
-"""MonoRace 7항 보상.
+"""MonoRace 7항 보상 + Track B 8번째 항 `p_slip`.
 
-    r = r_prog + r_gate − p_rate − p_offset − p_perc − p_Δu − p_u − p_crash
+    r = r_prog + r_gate − p_rate − p_offset − p_perc − p_slip − p_Δu − p_u − p_crash
 
 벌점 항은 계산 단계에서 이미 음수로 만들어 둔다 (total = sum(terms.values())).
 항별 λ와 on/off는 전부 YAML에서 온다 (config/reward_monorace.yaml).
+
+`p_slip` 은 MonoRace 원식에 없다 — 근거는 CLAUDE.md "8번째 항 p_slip" 절. 요지는
+MonoRace 가 카메라 없는 좌표 정책이라 사이드슬립을 벌할 이유가 없었다는 것이다.
 
 환경·PyBullet에 의존하지 않는다. GateEnv가 RewardContext를 채워 넘기고 이 모듈은 숫자만
 다루므로, 항별 부호·발동 조건을 시뮬레이터 없이 검증할 수 있다.
@@ -23,6 +26,7 @@ TERM_NAMES = (
     "p_rate",
     "p_offset",
     "p_perc",
+    "p_slip",
     "p_delta_u",
     "p_u",
     "p_crash",
@@ -92,6 +96,8 @@ class RewardContext:
     pass_offset: float = 0.0  # 통과 시점 게이트 중심 오차 [m]
     body_rates: np.ndarray = field(default_factory=lambda: np.zeros(3))  # 동체 각속도 [rad/s]
     theta_cam: float = 0.0  # 카메라 광축 ↔ 목표 게이트 방향 각 [rad]
+    vel_body: np.ndarray = field(default_factory=lambda: np.zeros(3))  # 동체계 속도 [m/s]
+    speed_xy: float = 0.0  # 월드 수평 속력 |v_xy| [m/s] — p_slip 의 저속 게이트용
     delta_action: np.ndarray = field(default_factory=lambda: np.zeros(4))  # 정규화 액션 변화량
     motor_norm: np.ndarray = field(default_factory=lambda: np.ones(4))  # 모터 RPM / MAX_RPM
     crashed: bool = False  # 충돌 또는 코스 이탈 — 둘 다 p_crash 대상이다
@@ -134,6 +140,23 @@ class MonoRaceReward:
             # 계단이므로 λ 는 초과분 형태보다 작아야 한다 (CLAUDE.md "보상 항의 함수 형태").
             theta = float(ctx.theta_cam)
             out["p_perc"] = -t["p_perc"].weight * theta if theta > theta_max else 0.0
+
+        if t["p_slip"].enabled:
+            # λ·|β_body| — 기수와 **진행 방향** 사이 각(사이드슬립)에 **선형**.
+            # β_body = atan2(v_by, v_bx): 0 = 기수 방향 전진(진짜 선회), π/2 = 순수 횡이동,
+            # π = 후진. 표준 항공 사이드슬립 정의와 같고, 조화 선회(v_by≈0)는 벌하지 않는다.
+            #
+            # 선형인 이유가 이 항의 존재 이유다. p_perc(계단)는 θ_max 아래에서 기울기가 0이라
+            # 86° -> 70° 같은 **부분 개선에 값을 주지 않는다.** 탐색이 닫힌 뒤에는 그 구간을
+            # 건널 수 없다 (CLAUDE.md "기울기가 0인 구간을 만드는 보상 형태").
+            #
+            # 저속 게이트: |v_xy| -> 0 에서 β_body 는 정의되지 않는다. 게이트가 없으면
+            # 1단계 호버가 수치 잡음의 방향을 각도로 읽어 상수 벌점을 먹는다.
+            min_speed = float(t["p_slip"].params["min_speed"])
+            if float(ctx.speed_xy) > min_speed:
+                v_body = np.asarray(ctx.vel_body, dtype=float)
+                slip = abs(float(np.arctan2(v_body[1], v_body[0])))
+                out["p_slip"] = -t["p_slip"].weight * slip
 
         if t["p_delta_u"].enabled:
             thresh = np.asarray(t["p_delta_u"].params["thresh"], dtype=float)

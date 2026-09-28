@@ -22,6 +22,14 @@ def _params(reward, name):
     return reward.cfg.terms[name].params
 
 
+def _slip_ctx(angle, speed=3.0):
+    """동체계 속도 방향이 기수에서 `angle` [rad] 벌어진 컨텍스트 (p_slip 용)."""
+    return RewardContext(
+        vel_body=np.array([speed * np.cos(angle), speed * np.sin(angle), 0.0]),
+        speed_xy=speed,
+    )
+
+
 # ------------------------------------------------------------------ 커리큘럼
 
 
@@ -94,6 +102,11 @@ def test_term_shapes_match_original_formulation(reward):
     # 선형: 2배 입력 -> 2배
     assert ratio("p_offset", lambda d: RewardContext(passed=True, pass_offset=d), 0.1, 0.2) == pytest.approx(2.0)
 
+    # p_slip 도 선형이다 — 이 항의 존재 이유가 형태다. 계단인 p_perc 가 θ_max 아래에서
+    # 기울기 0 이라 부분 개선(86°->70°)에 값을 주지 못하는 걸 메우는 항이라, 제곱이나
+    # 초과분 형태로 구현하면 그 목적이 그대로 사라진다.
+    assert ratio("p_slip", _slip_ctx, 0.2, 0.4) == pytest.approx(2.0)
+
     # 제곱: 2배 입력 -> 4배
     assert ratio("p_rate", lambda w: RewardContext(body_rates=np.array([w, 0, 0])), 1.0, 2.0) == pytest.approx(4.0)
 
@@ -121,6 +134,45 @@ def test_p_perc_fires_only_beyond_theta_max(reward):
     theta_max = np.deg2rad(_params(reward, "p_perc")["theta_max_deg"])
     assert reward.compute(RewardContext(theta_cam=theta_max - 0.1))[1]["p_perc"] == 0.0
     assert reward.compute(RewardContext(theta_cam=theta_max + 0.1))[1]["p_perc"] < 0
+
+
+def test_p_slip_penalizes_the_angle_between_nose_and_travel(reward):
+    """β_body = 0 이 진짜 선회, π/2 가 순수 횡이동, π 가 후진 — 단조 증가해야 한다.
+
+    4단계에서 측정된 β_body 는 31~86° 였다. 통과율 1.00 인데 기수가 안 돌아간 것이
+    이 각도에 그대로 나타난다 (docs/stage4_turn_findings.md 2차 진단).
+    """
+    def slip(angle):
+        return reward.compute(_slip_ctx(angle))[1]["p_slip"]
+
+    assert slip(0.0) == 0.0  # 기수 방향 전진 — 벌점 없음
+    forward, lateral, backward = slip(0.3), slip(np.pi / 2), slip(np.pi - 1e-9)
+    assert backward < lateral < forward < 0 or backward < lateral < forward == 0.0
+    assert lateral == pytest.approx(-reward.cfg.terms["p_slip"].weight * np.pi / 2)
+    # 좌우 대칭 — 한쪽으로만 도는 정책이 나오면 안 된다
+    assert slip(-0.8) == pytest.approx(slip(0.8))
+
+
+def test_p_slip_low_speed_gate_blocks_undefined_angle(reward):
+    """|v_xy| -> 0 에서 β_body 는 정의되지 않는다.
+
+    게이트가 없으면 1단계 호버가 수치 잡음의 방향을 각도로 읽어 상수 벌점을 먹는다 —
+    각도는 속력과 무관하므로 벌점이 줄지 않고, 호버가 영구 적자가 된다.
+    """
+    min_speed = _params(reward, "p_slip")["min_speed"]
+    assert reward.compute(_slip_ctx(np.pi / 2, speed=min_speed - 1e-6))[1]["p_slip"] == 0.0
+    assert reward.compute(_slip_ctx(np.pi / 2, speed=min_speed + 1e-6))[1]["p_slip"] < 0
+    # 게이트 위에서는 속력이 아니라 각도만 본다 (속도 자체를 벌하는 항이 아니다)
+    slow = reward.compute(_slip_ctx(1.0, speed=1.0))[1]["p_slip"]
+    fast = reward.compute(_slip_ctx(1.0, speed=5.0))[1]["p_slip"]
+    assert slow == pytest.approx(fast)
+
+
+def test_p_slip_ignores_vertical_velocity(reward):
+    """수직 성분은 사이드슬립이 아니다 — 상승·하강이 횡이동으로 읽히면 안 된다."""
+    ctx = _slip_ctx(0.0)
+    ctx.vel_body = np.array([ctx.vel_body[0], ctx.vel_body[1], 3.0])
+    assert reward.compute(ctx)[1]["p_slip"] == 0.0
 
 
 def test_p_delta_u_fires_only_beyond_per_component_threshold(reward):

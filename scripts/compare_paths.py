@@ -28,7 +28,17 @@ import numpy as np
 from trackb.envs.gate_env import GateEnv, default_track_path
 from trackb.envs.policy_repeat import PolicyRepeatWrapper
 
-TERM_ORDER = ["r_prog", "r_gate", "p_rate", "p_offset", "p_perc", "p_delta_u", "p_u", "p_crash"]
+TERM_ORDER = [
+    "r_prog",
+    "r_gate",
+    "p_rate",
+    "p_offset",
+    "p_perc",
+    "p_slip",
+    "p_delta_u",
+    "p_u",
+    "p_crash",
+]
 
 
 def rollout(env, act_fn, seed: int, std: float, rng: np.random.Generator) -> dict:
@@ -187,6 +197,13 @@ def main() -> None:
     ap.add_argument("--episodes", type=int, default=5, help="노이즈 구간 평균 낼 에피소드 수")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
+        "--bearing-max",
+        type=float,
+        default=None,
+        help="4단계 선회 드릴의 β 랜덤화 범위 [deg]. 커리큘럼 램프 수준을 재현한다 "
+        "(0 이면 정면 게이트 = 워밍스타트 조건, 미지정이면 트랙 상한)",
+    )
+    ap.add_argument(
         "--policy",
         action="append",
         default=[],
@@ -196,6 +213,8 @@ def main() -> None:
     args = ap.parse_args()
 
     env = PolicyRepeatWrapper(GateEnv(gui=False, curriculum_stage=args.stage, track=args.track))
+    if args.bearing_max is not None:
+        env.unwrapped.set_bearing_max_deg(args.bearing_max)
     paths = scripted_paths(env.unwrapped)
 
     for spec in args.policy:
@@ -210,7 +229,11 @@ def main() -> None:
         paths[label] = lambda obs, e, _m=model, _d=dim: _m.predict(obs[..., :_d], deterministic=True)[0]
 
     loop = bool(env.unwrapped.TRACK.loop)
-    for tag, std, n in [("결정론적", 0.0, 1), (f"노이즈 std={args.std}", args.std, args.episodes)]:
+    # 게이트 방위각이 에피소드마다 바뀌는 트랙(4단계 선회 드릴)은 결정론적 구간도 평균을
+    # 내야 한다 — 한 에피소드만 보면 그 한 번의 β 를 트랙 전체로 착각한다. 시드가 경로마다
+    # 같으므로 β 열은 경로 간 정렬돼 있다.
+    det_n = args.episodes if env.unwrapped.BEARING_CEIL_DEG is not None else 1
+    for tag, std, n in [("결정론적", 0.0, det_n), (f"노이즈 std={args.std}", args.std, args.episodes)]:
         print(f"\n===== {tag} =====")
         print(f"{'경로':<14} {'누적보상':>10} {'스텝':>6} {'게이트':>6} {'랩':>4} {'종료':>14} {'중심오차':>8}   항별")
         rows = []

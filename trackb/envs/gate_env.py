@@ -38,7 +38,7 @@ from trackb.track.track import Track, check_gate_pass, gate_crossing
 _OBS_DIM = 21
 
 # 구간 평균을 내는 상태 항. 나머지는 구간 내 1회만 발동하므로 그대로 더한다.
-_MEAN_TERMS = ("p_rate", "p_perc", "p_u")
+_MEAN_TERMS = ("p_rate", "p_perc", "p_slip", "p_u")
 
 
 class InitPerturb(NamedTuple):
@@ -428,6 +428,10 @@ class GateEnv(CTBRAviary):
             pass_offset=self._pass_offset,
             body_rates=CTBRRateControl.world_to_body_rates(state[13:16], rot),
             theta_cam=self._camera_angle_to_gate(state[0:3], rot),
+            # p_slip: 각도는 동체계 속도로 재고(표준 사이드슬립), 저속 게이트는 월드 수평
+            # 속력에 건다. rot 은 동체->월드이므로 전치가 월드->동체다.
+            vel_body=rot.T @ state[10:13],
+            speed_xy=float(np.linalg.norm(state[10:12])),
             delta_action=self._delta_action,
             # p_u 는 각속도 채널이 아니라 CTBR 레이어가 실제로 낸 RPM에 건다 (CLAUDE.md).
             # last_clipped_action 이 _preprocessAction 의 출력(RPM)이다.
