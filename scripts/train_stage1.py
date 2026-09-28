@@ -227,11 +227,195 @@ class BearingCurriculumCallback(BaseCallback):
         return True
 
 
+class PerTrackStatsCallback(BaseCallback):
+    """지표를 **트랙별로** 쪼개 남긴다 (5c 트랙 혼합 전용).
+
+    전체 평균을 보면 안 되는 이유가 두 개다.
+
+    1. **circle 이 가린다.** 5b 정책은 circle 에서 timeout(1441스텝)까지 사는데 kidney·figure8
+       에서는 98~118 스텝에 이탈한다. 스텝 가중 평균이면 circle 이 표본의 대부분이고,
+       새 트랙이 전혀 나아지지 않아도 전체 수치는 멀쩡해 보인다.
+    2. **조건부 지역 최적이 원리적으로 가능하다.** 관측 16~19(다음 게이트 상대 위치·yaw)가
+       트랙을 **구분해 주므로** 정책은 "circle 에서만 날고 나머지는 호버" 를 학습할 수 있다.
+       그 상태의 전체 평균은 좋아 보이고, 트랙별로 쪼개야만 drift 가 보인다.
+
+    남기는 것: 통과율·게이트 수·랩 완주율·종료 사유·속력(평균/최대).
+    속력을 넣는 이유는 5c 의 목적이 "코너 반경에 맞춰 속도를 조절한다" 이기 때문이다 —
+    보상이나 통과율은 그게 되는지 말해 주지 않는다. r_min 1.80m 트랙에서 8 m/s 는 뱅크
+    74.9° 를 요구하고 절대 한계가 63.6° 라, **속력이 안 내려가면 무엇을 해도 못 돈다.**
+    """
+
+    def __init__(self, log_freq: int = 1000, window: int = 30):
+        super().__init__()
+        self.log_freq = log_freq
+        self.window = int(window)
+        self._n = 0
+        # 트랙별 에피소드 히스토리
+        self._passes: dict[str, deque[int]] = {}
+        self._laps: dict[str, deque[int]] = {}
+        self._reasons: dict[str, deque[str]] = {}
+        self._speed_mean: dict[str, deque[float]] = {}
+        self._speed_max: dict[str, deque[float]] = {}
+        # env 인덱스별 진행 중 에피소드 누적. 종료 스텝에 트랙별 히스토리로 flush 한다.
+        # (에피소드 도중에는 트랙이 안 바뀐다 — GateEnv.set_track 이 reset 경계로 미룬다.)
+        self._ep: dict[int, dict[str, float]] = {}
+
+    def _hist(self, table: dict[str, deque], track: str) -> deque:
+        return table.setdefault(track, deque(maxlen=self.window))
+
+    def _on_step(self) -> bool:
+        for idx, info in enumerate(self.locals.get("infos", [])):
+            ep = self._ep.setdefault(idx, {"passes": 0.0, "speed_sum": 0.0, "n": 0.0, "speed_max": 0.0})
+            speed = float(info.get("speed", 0.0))
+            ep["speed_sum"] += speed
+            ep["n"] += 1.0
+            ep["speed_max"] = max(ep["speed_max"], speed)
+            if info.get("gate_passed", False):
+                ep["passes"] += 1.0
+            self._n += 1
+
+            if "episode" in info:
+                track = str(info.get("track", "unknown"))
+                ep = self._ep.pop(idx)
+                self._hist(self._passes, track).append(int(ep["passes"]))
+                self._hist(self._laps, track).append(int(info.get("laps", 0)))
+                self._hist(self._speed_mean, track).append(ep["speed_sum"] / max(ep["n"], 1.0))
+                self._hist(self._speed_max, track).append(ep["speed_max"])
+                if "termination" in info:
+                    self._hist(self._reasons, track).append(info["termination"])
+
+        if self._n >= self.log_freq:
+            for track, passes in self._passes.items():
+                self.logger.record(f"track_{track}/gate_pass_rate", float(np.mean([p > 0 for p in passes])))
+                self.logger.record(f"track_{track}/gates_per_episode", float(np.mean(passes)))
+            for track, laps in self._laps.items():
+                self.logger.record(f"track_{track}/lap_complete_rate", float(np.mean([l >= 1 for l in laps])))
+                self.logger.record(f"track_{track}/laps_per_episode", float(np.mean(laps)))
+            for track, speeds in self._speed_mean.items():
+                self.logger.record(f"track_{track}/speed_mean", float(np.mean(speeds)))
+            for track, speeds in self._speed_max.items():
+                self.logger.record(f"track_{track}/speed_max", float(np.mean(speeds)))
+            for track, reasons in self._reasons.items():
+                for reason in RewardTermsCallback.REASONS:
+                    self.logger.record(
+                        f"track_{track}/termination_{reason}", float(np.mean([r == reason for r in reasons]))
+                    )
+            self._n = 0
+        return True
+
+
+class TrackMixCurriculumCallback(BaseCallback):
+    """트랙 3종 혼합의 비중을 **트랙별 성공률에 따라** 올린다 (5c).
+
+    `BearingCurriculumCallback` 과 같은 기제다 — 성공률 게이팅, 창이 다 찼을 때만 판정,
+    올린 뒤 창 비우기. 다른 점은 셋이다.
+
+    **1. 비중을 env 슬롯 단위로 준다 (리셋마다 추첨이 아니다).** SB3 는 롤아웃마다 env 하나당
+    정확히 `n_steps` 개를 모으므로, **env 단위 배정이면 스텝 점유율 = env 점유율**이 되어
+    에피소드 길이와 무관해진다. 추첨식이면 점유율이 길이 가중이 된다: circle 은 1441스텝
+    (timeout 까지 산다) 인데 kidney 는 98스텝(즉시 이탈)이라 14.7배 차이다. (⅓,⅓,⅓) 로
+    추첨해도 실제 스텝은 circle 87% · kidney 5.9% 이고, 램프 초기 (0.8, 0.1, 0.1) 이면
+    kidney 가 **0.8% = 버퍼당 0.7 에피소드**라 사실상 학습에 안 들어간다 — 그러면 성공률이
+    안 오르고, 안 오르니 비중도 안 오르는 **교착**이 된다. env 단위면 최소 단위인 1 env 도
+    12.5% · 버퍼당 1024스텝 · 10.4 에피소드라 신호가 충분하다.
+
+    **2. 문턱이 트랙별이다.** 전체 평균으로 게이팅하면 circle 의 1.00 이 가려서 kidney 가
+    0.00 이어도 비중이 올라간다 (PerTrackStatsCallback 주석).
+
+    **3. 성공을 `success` 가 아니라 "랩 1회 이상" 으로 센다.** 3종 전부 `loop: true` 라
+    `success` 종료가 아예 없다 (CLAUDE.md "순환 트랙에는 성공 신호가 없다"). `gate_pass_rate`
+    도 못 쓴다 — 게이트 한 개만 지나도 1.0 이라 즉시 포화한다. `loop: false` 트랙과 섞여도
+    되도록 둘 다 인정한다.
+
+    **여기서는 램프가 멈춰도 덜 위험하다.** 4단계 방위각 램프는 멈추면 그 난이도에서 더 못
+    가지만, 이쪽은 하한이 1 env(12.5%)라 멈춰도 새 트랙 학습은 계속 돈다. 램프는 **강조**를
+    조절할 뿐이다. 그래서 문턱을 4단계와 같은 0.8 로 둔다.
+    """
+
+    def __init__(
+        self,
+        tracks: list[Path],
+        n_envs: int,
+        threshold: float = 0.8,
+        window: int = 30,
+        base_floor: int = 2,
+        new_cap: int = 3,
+    ):
+        super().__init__()
+        if len(tracks) < 2:
+            raise ValueError("트랙 혼합은 2종 이상에서만 의미가 있다")
+        # 이름은 YAML stem 이다 — GateEnv 가 info["track"] 에 넣는 키와 같아야 집계가 맞는다.
+        self.paths = {Path(t).stem: str(t) for t in tracks}
+        track_names = [Path(t).stem for t in tracks]
+        # 0번이 **기준 트랙**이다 (이미 날 줄 아는 트랙 = circle). 나머지가 램프 대상.
+        self.base, self.new = track_names[0], track_names[1:]
+        self.n_envs = int(n_envs)
+        self.threshold = float(threshold)
+        self.window = int(window)
+        self.base_floor = int(base_floor)
+        self.new_cap = int(new_cap)
+        if self.base_floor + len(self.new) > n_envs:
+            raise ValueError(f"env {n_envs} 개로는 기준 {self.base_floor} + 신규 {len(self.new)} 를 못 채운다")
+        # 시작: 신규 트랙마다 1 env, 나머지는 전부 기준 트랙.
+        self.counts = {self.base: n_envs - len(self.new), **{t: 1 for t in self.new}}
+        self._outcomes: dict[str, deque[bool]] = {t: deque(maxlen=window) for t in self.new}
+        self._assignment: list[str] = []
+
+    def _layout(self) -> list[str]:
+        """env 인덱스 -> 트랙. 기준 트랙이 앞을 채운다 — 비중이 바뀌어도 **접두사가 안정**이라
+        이미 그 트랙을 돌던 env 는 건드리지 않는다 (불필요한 트랙 교체 = 에피소드 낭비)."""
+        out = [self.base] * self.counts[self.base]
+        for t in self.new:
+            out += [t] * self.counts[t]
+        return out
+
+    def _push(self) -> None:
+        layout = self._layout()
+        for idx, track in enumerate(layout):
+            if idx < len(self._assignment) and self._assignment[idx] == track:
+                continue
+            self.training_env.env_method("set_track", self.paths[track], indices=[idx])
+        self._assignment = layout
+
+    def _on_training_start(self) -> None:
+        self._push()
+        print(f"[curriculum] 트랙 혼합 시작: {self.counts}")
+
+    def _on_step(self) -> bool:
+        for info in self.locals.get("infos", []):
+            if "episode" not in info:
+                continue
+            track = str(info.get("track", ""))
+            if track in self._outcomes:
+                # 순환 트랙은 success 가 없으므로 "랩 1회 이상" 이 성공이다. loop: false 트랙과
+                # 섞일 수 있으니 success 도 같이 인정한다.
+                ok = int(info.get("laps", 0)) >= 1 or info.get("termination") == "success"
+                self._outcomes[track].append(bool(ok))
+
+        for track in self.new:
+            hist = self._outcomes[track]
+            if len(hist) < self.window or self.counts[track] >= self.new_cap:
+                continue
+            if self.counts[self.base] <= self.base_floor:
+                continue
+            if float(np.mean(hist)) >= self.threshold:
+                self.counts[track] += 1
+                self.counts[self.base] -= 1
+                self._push()
+                # 새 비중의 성적은 아직 관측되지 않았다 (4단계 램프와 같은 이유).
+                hist.clear()
+                print(f"[curriculum] {track} envs -> {self.counts[track]} @ {self.num_timesteps} steps")
+
+        for track, count in self.counts.items():
+            self.logger.record(f"curriculum/envs_{track}", count)
+        return True
+
+
 def snapshot_config(run_dir: Path, args: argparse.Namespace) -> None:
     """재현에 필요한 것 전부를 실행 디렉터리에 복사한다. 나중에 YAML을 고쳐도 이 실행은 남는다."""
     cfg_dir = run_dir / "config"
     cfg_dir.mkdir(parents=True, exist_ok=True)
-    for src in (default_reward_path(), default_config_path(), Path(args.track)):
+    for src in (default_reward_path(), default_config_path(), *(Path(t) for t in args.track)):
         shutil.copy2(src, cfg_dir / src.name)
 
     try:
@@ -334,7 +518,9 @@ def main() -> None:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--n-envs", type=int, default=8)
     ap.add_argument("--run-name", type=str, default=None)
-    ap.add_argument("--track", type=str, default=str(default_track_path()))
+    # 두 개 이상 주면 **트랙 혼합**이 된다 (5c). 첫 번째가 기준 트랙(이미 날 줄 아는 쪽)이고
+    # 나머지가 램프 대상이다 — TrackMixCurriculumCallback 참고.
+    ap.add_argument("--track", type=str, nargs="+", default=[str(default_track_path())])
     ap.add_argument("--checkpoint-freq", type=int, default=100_000, help="총 스텝 기준")
     ap.add_argument("--n-steps", type=int, default=1024, help="env당 rollout 길이")
     ap.add_argument("--batch-size", type=int, default=2048)
@@ -365,8 +551,12 @@ def main() -> None:
     snapshot_config(run_dir, args)
 
     set_random_seed(args.seed)
+    tracks = [Path(t) for t in args.track]
+    # env 는 전부 **기준 트랙**으로 만든다. 혼합이면 커리큘럼 콜백이 학습 시작 시점에 슬롯을
+    # 배정한다 (set_track 은 reset 경계에서 적용되므로 배정받은 env 는 첫 에피소드만 기준
+    # 트랙으로 돈다 — 8192스텝 버퍼에서 1441스텝 한 판이라 무시할 수 있다).
     env = make_vec_env(
-        make_env(args.stage, Path(args.track), InitPerturb() if args.perturb_init else None),
+        make_env(args.stage, tracks[0], InitPerturb() if args.perturb_init else None),
         n_envs=args.n_envs,
         seed=args.seed,
         vec_env_cls=SubprocVecEnv if args.n_envs > 1 else None,
@@ -424,10 +614,15 @@ def main() -> None:
     ]
     # 방위각 상한이 있는 트랙(4단계 선회 드릴)에서만 커리큘럼을 붙인다. 트랙 YAML 이
     # 단일 출처라 스크립트 인자로 난이도를 따로 주지 않는다.
-    ceil_deg = Track.from_yaml(args.track).bearing_max_deg
+    ceil_deg = Track.from_yaml(tracks[0]).bearing_max_deg
     if ceil_deg is not None:
         callbacks.append(BearingCurriculumCallback(ceil_deg))
         print(f"[train] 방위각 커리큘럼: 0° -> {ceil_deg:.0f}° (성공률 게이팅)")
+    if len(tracks) > 1:
+        callbacks.append(TrackMixCurriculumCallback(tracks, args.n_envs))
+        # 전체 평균은 circle 이 가리므로 트랙별 지표가 없으면 5c 는 사실상 관측 불가다.
+        callbacks.append(PerTrackStatsCallback())
+        print(f"[train] 트랙 혼합: 기준 {tracks[0].stem} + {[t.stem for t in tracks[1:]]}")
 
     model.learn(total_timesteps=args.timesteps, callback=callbacks, progress_bar=False)
     model.save(str(run_dir / "final_model"))

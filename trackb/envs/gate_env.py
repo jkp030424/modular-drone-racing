@@ -54,6 +54,19 @@ def default_track_path() -> Path:
     return Path(__file__).resolve().parent.parent / "config" / "tracks" / "single_gate.yaml"
 
 
+def _resolve_track(track: str | Path | Track | None) -> tuple[Track, str]:
+    """트랙 인자를 (Track, 이름) 으로 푼다.
+
+    이름은 YAML 파일 stem 이다 — 5c 트랙 혼합에서 **지표를 트랙별로 쪼개는 키**로 쓴다.
+    전체 평균은 circle 이 가려 버려서(에피소드가 14배 길고 성공률이 1.00) 새 트랙의 신호가
+    안 보인다. Track 객체를 직접 준 경로(테스트·스크립트)는 파일명이 없으므로 "custom".
+    """
+    if isinstance(track, Track):
+        return track, "custom"
+    path = Path(track or default_track_path())
+    return Track.from_yaml(path), path.stem
+
+
 class GateEnv(CTBRAviary):
     """게이트 트랙을 도는 RL 환경. 정책 주기 분리는 PolicyRepeatWrapper로 바깥에서 씌운다."""
 
@@ -72,7 +85,9 @@ class GateEnv(CTBRAviary):
         init_perturb: InitPerturb | None = None,
     ):
         # _addObstacles (게이트 바디 생성)가 super().__init__ 안에서 호출되므로 그 전에 있어야 한다.
-        self.TRACK = track if isinstance(track, Track) else Track.from_yaml(track or default_track_path())
+        self.TRACK, self.TRACK_NAME = _resolve_track(track)
+        # set_track 이 예약해 둔 트랙. 다음 reset 경계에서만 적용한다 (set_track 주석).
+        self._pending_track: str | Path | Track | None = None
         self._gate_body_ids: list[int] = []
         self.INIT_PERTURB = init_perturb
         # super().__init__ 안에서 _computeObs 가 불리므로 종료 플래그가 미리 있어야 한다.
@@ -188,7 +203,40 @@ class GateEnv(CTBRAviary):
 
     # ------------------------------------------------------------------ episode state
 
+    def set_track(self, track: str | Path | Track) -> None:
+        """다음 에피소드부터 다른 트랙을 쓴다 (5c 트랙 혼합 커리큘럼 콜백이 env_method 로 호출).
+
+        **즉시가 아니라 reset 경계에서 적용한다.** 콜백은 롤아웃 도중(에피소드 중간)에 불리는데,
+        거기서 트랙을 갈면 그 에피소드의 r_prog 기준·게이트 인덱스·이탈 경계가 한 스텝 만에
+        전부 바뀌어 **진행 중인 에피소드가 오염**된다 (_resample_gate_bearing 이 reset 안에서만
+        불리는 것과 같은 이유). 예약해 두면 그 에피소드는 원래 트랙으로 정상 종료하고,
+        통계도 그 트랙으로 집계된다.
+        """
+        self._pending_track = track
+
+    def _apply_track(self, track: str | Path | Track) -> None:
+        """트랙 교체의 실제 적용. reset 맨 앞(= super().reset() 전)에서만 부른다.
+
+        게이트 바디는 건드리지 않는다 — p.resetSimulation 이 월드를 지우고 _housekeeping 이
+        _addObstacles 를 다시 부르므로, self.TRACK 만 바꿔 두면 새 트랙의 게이트로 만들어진다.
+        **INIT_XYZS/INIT_RPYS 를 같이 갱신해야 한다**: BaseAviary._housekeeping 이 드론을 그
+        값으로 되돌리므로, 안 바꾸면 기체만 이전 트랙의 시작점에 남는다 (게이트는 새 트랙 —
+        조용히 어긋난다).
+        """
+        self.TRACK, self.TRACK_NAME = _resolve_track(track)
+        self._base_track = self.TRACK
+        # 방위각 랜덤화는 트랙 속성이다 (4단계 선회 드릴 트랙에만 있다). 트랙이 바뀌면
+        # 상한도 같이 바뀌고, 범위는 __init__ 과 같은 규칙으로 다시 잡는다.
+        self.BEARING_CEIL_DEG = self.TRACK.bearing_max_deg
+        self._bearing_max_deg = 0.0 if self.BEARING_CEIL_DEG is None else float(self.BEARING_CEIL_DEG)
+        self._gate_bearing = 0.0
+        self.INIT_XYZS = self.TRACK.start_position.reshape(1, 3).copy()
+        self.INIT_RPYS = np.array([[0.0, 0.0, self.TRACK.start_yaw]])
+
     def reset(self, seed=None, options=None):
+        if self._pending_track is not None:
+            self._apply_track(self._pending_track)
+            self._pending_track = None
         self._gate_idx = 0
         self._progress_delta = 0.0
         self._last_pass = False
@@ -568,6 +616,13 @@ class GateEnv(CTBRAviary):
 
     def _computeInfo(self):
         info = {
+            # 5c 트랙 혼합의 **집계 키**. 전체 평균은 circle 이 가린다 (에피소드가 14배 길고
+            # 성공률 1.00) — 지표는 전부 이 키로 쪼개서 봐야 한다.
+            "track": self.TRACK_NAME,
+            # 속력 [m/s]. 5c 의 감시 대상이다 — 과속이 kidney·figure8 절벽의 원인이고
+            # (r_min 1.80m 에서 8 m/s 는 뱅크 74.9° 요구, 절대 한계 63.6° 밖), 그게 줄어드는지는
+            # 보상·통과율이 아니라 이 값으로만 보인다.
+            "speed": float(np.linalg.norm(self.vel[0, :])),
             "gate_idx": self._gate_idx,
             "gate_passed": self._last_pass,
             # 통과 시점의 게이트 중심 오차(m). 3단계 성공 지표다 — 통과율은 2단계에서 이미
