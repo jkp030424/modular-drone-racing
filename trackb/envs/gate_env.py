@@ -193,6 +193,8 @@ class GateEnv(CTBRAviary):
         self._progress_delta = 0.0
         self._last_pass = False
         self._pass_offset = 0.0
+        self._pass_slip = 0.0
+        self._pass_gate_idx = 0
         self._crashed = False
         self._collided = False
         self._out_of_bounds = False
@@ -319,6 +321,22 @@ class GateEnv(CTBRAviary):
         crossing = gate_crossing(gate, self._prev_pos, curr_pos) if self._last_pass else None
         self._pass_offset = float(np.hypot(*crossing)) if crossing is not None else 0.0
 
+        if self._last_pass:
+            # 통과 시점의 사이드슬립 β_body [rad]. 통과율로는 "기수를 돌려 선회한" 정책과
+            # "기수 고정하고 횡이동으로 지나간" 정책이 **같은 1.00** 으로 보이므로, 4단계
+            # 2차 진단에서 그 둘을 가른 지표를 게이트별로 남긴다 (CLAUDE.md "우회 경로는
+            # 하나만 넣어보면 안 된다" 표의 β_body 열). 0 = 기수 방향 전진, π/2 = 순수 횡이동.
+            #
+            # p_slip 과 달리 min_speed 게이트를 걸지 않는다 — 벌점이 아니라 진단값이고,
+            # 게이트 통과 순간의 속력은 정지 근처가 아니다. 또 여기서만 구하므로 통과하지
+            # 않은 스텝의 값은 직전 통과 값이 남는다 → gate_passed 인 스텝만 집계할 것.
+            rot = np.array(p.getMatrixFromQuaternion(self.quat[0, :])).reshape(3, 3)
+            v_body = rot.T @ self.vel[0, :]
+            self._pass_slip = abs(float(np.arctan2(v_body[1], v_body[0])))
+            # 인덱스는 **전진 전** 값이다. 아래에서 _gate_idx 가 올라가므로 여기서 잡아둔다 —
+            # info 의 gate_idx 로 집계하면 "다음 목표" 기준이 되어 한 칸씩 밀린다.
+            self._pass_gate_idx = self._gate_idx
+
         # 목표 게이트를 역방향으로 지나면 실패다 (실물 레이싱의 순서 규칙). **목표 게이트만**
         # 본다 — 이미 지나온 게이트로 되돌아 들어가는 건 r_prog 손실로 알아서 벌받고,
         # 전 게이트를 다 보면 랩 중 흔들림이 거짓 실패를 만든다. 목표만 보면 규칙이 관측
@@ -382,8 +400,19 @@ class GateEnv(CTBRAviary):
 
         [p_gi(3), v_gi(3), Φ(3), Ω(3), ω(4), p_gi,gi+1(3), ψ_gi,gi+1(1), θ_uptilt(1)]
 
+        Φ(3) = [롤, 피치, **목표 게이트 기준 상대 요**]. 롤·피치는 월드(중력) 기준 그대로다.
+        게이트가 roll=pitch=0 인 수직 프레임이라 게이트 좌표계의 z 축이 월드 z 와 같고,
+        따라서 요만 게이트 기준으로 다시 잡아도 축이 섞이지 않는다. 그 결과 관측 앞 9차원
+        (p_gi · v_gi · Φ)이 모두 같은 기준계가 된다.
+
+        **한때 월드 절대 요를 그대로 실었고, 그게 4->5 워밍스타트 붕괴의 원인이었다.**
+        실측(runs/stage4_sliprev120, logs/warmstart_*): 1~3단계 트랙은 게이트 yaw=0 이라
+        상대 = 절대(무변화)이고, 4단계는 절대 요 [-128°, +100°] 만 봤는데 circle 한 랩은
+        요를 360° 쓸며 ±180° 를 넘는다 — 그 넘는 지점이 마침 게이트 2->3 사이다. 즉 절대
+        요는 랩 트랙에서 영구히 분포 밖이다. 정보 손실은 없다: 4단계 트랙에서 이 차원을
+        0 으로 가려도 성공률 1.00 -> 0.92 뿐이라, 상대화로 잃는 것보다 얻는 불변성이 크다.
+
         가정(미확정, 실측/설계 확정 시 교체):
-          - Φ: 월드 좌표계 오일러각. 게이트 상대 각도 대신 씀.
           - ω(4): 실제 모터 RPM이 아니라 정책이 낸 마지막 CTBR 정규화 액션 [c,ωx,ωy,ωz].
             CLAUDE.md 지침대로, 우리 액션 공간이 4모터 명령이 아니므로 p_u 보상항과
             달리 관측에서는 "정책이 실제로 낸 값"을 그대로 노출한다.
@@ -395,7 +424,7 @@ class GateEnv(CTBRAviary):
         gate = self.TRACK.gates[self._gate_idx]
         p_gi = gate.to_local(pos_world)
         v_gi = gate.rotation().T @ vel_world
-        phi = rpy
+        phi = np.array([rpy[0], rpy[1], _wrap_to_pi(float(rpy[2]) - gate.yaw)])
         rot = np.array(p.getMatrixFromQuaternion(quat)).reshape(3, 3)
         omega_body = CTBRRateControl.world_to_body_rates(ang_vel_world, rot)
         last_action = self.action_buffer[-1][0, :] if len(self.action_buffer) > 0 else np.zeros(4)
@@ -530,6 +559,10 @@ class GateEnv(CTBRAviary):
             # 1.00 이라 더 오르지 않고, p_offset 이 실제로 듣는지는 이 값으로만 보인다.
             # 통과하지 않은 스텝에서는 0.0 이므로 gate_passed 가 True 인 스텝만 집계할 것.
             "pass_offset": self._pass_offset,
+            # 통과 시점 사이드슬립과 **그 통과의 게이트 인덱스**(전진 전). 둘 다 gate_passed
+            # 가 True 인 스텝에서만 의미가 있다 (_advance_gate_progress 주석 참고).
+            "pass_slip": self._pass_slip,
+            "pass_gate_idx": self._pass_gate_idx,
             "laps": self._laps,
             # 4단계(선회) 지표 한 쌍. 필요한 꺾임은 2·bearing 이고 yaw_rotation 이 그걸 따라가야
             # 선회를 배운 것이다. 하나만 보면 안 된다 — 둘의 **비**가 지표다.

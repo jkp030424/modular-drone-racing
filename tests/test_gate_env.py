@@ -19,6 +19,47 @@ def test_observation_is_21_dim_and_finite():
     env.close()
 
 
+def test_observation_yaw_is_relative_to_the_target_gate():
+    """Φ 의 요는 월드 절대각이 아니라 **목표 게이트 기준 상대각**이다.
+
+    월드 절대 요를 실으면 관측이 트랙 방위에 따라 달라져, 같은 상대 기하가 트랙마다 다른
+    입력이 된다. 실제로 4->5 워밍스타트가 그래서 붕괴했다 (circle 한 랩은 요를 360° 쓸며
+    ±180° 를 넘는데 4단계는 [-128°,+100°] 만 봤다). GateEnv._build_observation 주석 참고.
+
+    같이 고정하는 두 성질:
+      - 게이트 yaw=0 인 트랙(1~3단계 single_gate)에서는 상대 = 절대라 **무변화**여야 한다.
+        그래야 3단계 체크포인트가 이 변경 뒤에도 그대로 워밍스타트에 쓰인다.
+      - 롤·피치는 월드(중력) 기준 그대로. 게이트가 수직 프레임(roll=pitch=0)이라 게이트
+        좌표계 z 축이 월드 z 와 같아서, 요만 다시 잡아도 축이 섞이지 않는다.
+    """
+    env = GateEnv(gui=False, curriculum_stage=2)
+    assert env.TRACK.gates[0].yaw == pytest.approx(0.0), "이 테스트는 yaw=0 게이트 트랙 기준이다"
+    obs, _ = env.reset(seed=0)
+    for yaw in (0.0, 0.7, -2.6, 3.0):
+        rpy = np.array([0.15, -0.2, yaw])
+        p.resetBasePositionAndOrientation(
+            env.DRONE_IDS[0], env.pos[0, :], p.getQuaternionFromEuler(rpy), physicsClientId=env.CLIENT
+        )
+        env._updateAndStoreKinematicInformation()
+        obs = env._build_observation()
+        assert obs[6] == pytest.approx(rpy[0], abs=1e-6)  # 롤 — 월드 기준 그대로
+        assert obs[7] == pytest.approx(rpy[1], abs=1e-6)  # 피치 — 월드 기준 그대로
+        assert obs[8] == pytest.approx(yaw, abs=1e-6)  # 게이트 yaw=0 이라 무변화
+    env.close()
+
+    # 게이트가 돌아간 트랙에서는 차이가 실제로 나야 한다 (위 무변화가 "상대화를 안 한 것"이
+    # 아니라 "이 트랙에서 상대 = 절대" 라서임을 구분한다).
+    env = GateEnv(gui=False, curriculum_stage=4, track=Path("trackb/config/tracks/single_gate_turn.yaml"))
+    env.reset(seed=3)
+    gate_yaw = env.TRACK.gates[0].yaw
+    assert abs(gate_yaw) > 0.1, "방위각 랜덤화가 안 걸린 시드 — 테스트 전제가 깨졌다"
+    obs = env._build_observation()
+    expected = (float(env.rpy[0, 2]) - gate_yaw + np.pi) % (2 * np.pi) - np.pi
+    assert obs[8] == pytest.approx(expected, abs=1e-6)
+    assert abs(obs[8] - float(env.rpy[0, 2])) > 0.05  # 절대각을 그대로 실었으면 여기서 걸린다
+    env.close()
+
+
 def test_camera_uptilt_randomizes_per_episode_and_is_observable():
     """업틸트는 에피소드마다 바뀌고 관측 마지막 차원에 그대로 실린다.
 
@@ -73,6 +114,56 @@ def _teleport_through_gate(env, gate_idx=0):
     )
     env._updateAndStoreKinematicInformation()
     env._advance_gate_progress()
+
+
+def test_pass_slip_is_body_frame_and_indexed_before_advance():
+    """통과 시점 β_body 와 **전진 전** 게이트 인덱스를 info 로 내보내는 것을 고정한다.
+
+    통과율은 "기수를 돌려 선회한" 정책과 "기수 고정하고 횡이동으로 지나간" 정책을 구분하지
+    못한다 — 4단계 2차 진단에서 통과율 1.00 뒤에 β_body 86° 가 숨어 있었다. 5단계 순환
+    트랙에서 그걸 게이트별로 보려면 두 값이 다 필요하다.
+
+    인덱스가 전진 전 값이어야 하는 이유: info["gate_idx"] 는 통과 직후 **다음 목표**라
+    그걸로 집계하면 β_body 가 한 칸씩 밀려 엉뚱한 게이트에 붙는다.
+    """
+    track = default_track_path().parent / "circle_lap.yaml"
+    env = GateEnv(gui=False, curriculum_stage=5, track=track)
+    env.reset(seed=0)
+
+    gate = env.TRACK.gates[0]
+    fwd = gate.rotation()[:, 0]
+    env._prev_pos = gate.position - 0.3 * fwd
+    p.resetBasePositionAndOrientation(
+        env.DRONE_IDS[0], gate.position + 0.3 * fwd, [0, 0, 0, 1], physicsClientId=env.CLIENT
+    )
+    # 기수 +x(단위 쿼터니언), 월드 속도는 +y 뿐 -> 동체계 속도 (0, v, 0) -> β_body = 90°.
+    # 순수 횡이동이고, 이 값이 우리가 감시하려는 실패 모드 그 자체다.
+    p.resetBaseVelocity(
+        env.DRONE_IDS[0], linearVelocity=[0.0, 3.0, 0.0], physicsClientId=env.CLIENT
+    )
+    env._updateAndStoreKinematicInformation()
+    env._advance_gate_progress()
+
+    info = env._computeInfo()
+    assert info["gate_passed"]
+    assert info["pass_gate_idx"] == 0, "통과한 게이트가 아니라 다음 목표로 집계되고 있다"
+    assert info["gate_idx"] == 1, "인덱스는 정상 전진해야 한다"
+    assert np.isclose(info["pass_slip"], np.pi / 2, atol=1e-6)
+
+    # 기수를 진행 방향으로 돌리면 β_body -> 0. 부호가 아니라 **크기**를 재는 것도 같이 고정.
+    env.reset(seed=0)
+    env._prev_pos = gate.position - 0.3 * fwd
+    yaw90 = p.getQuaternionFromEuler([0.0, 0.0, np.pi / 2])
+    p.resetBasePositionAndOrientation(
+        env.DRONE_IDS[0], gate.position + 0.3 * fwd, yaw90, physicsClientId=env.CLIENT
+    )
+    p.resetBaseVelocity(
+        env.DRONE_IDS[0], linearVelocity=[0.0, 3.0, 0.0], physicsClientId=env.CLIENT
+    )
+    env._updateAndStoreKinematicInformation()
+    env._advance_gate_progress()
+    assert env._computeInfo()["pass_slip"] < 1e-6
+    env.close()
 
 
 def test_last_gate_pass_terminates_as_success():

@@ -103,6 +103,12 @@ class RewardTermsCallback(BaseCallback):
         # 지날 수 있어서, yaw-lock 정책과 선회 정책이 같은 통과율을 낸다. 5a 를 정체시킨 게
         # 정확히 그 yaw-lock 이므로 이 비가 4단계의 실질 성공 지표다.
         self._yaw_follow: deque[float] = deque(maxlen=window)
+        # 통과 시점 사이드슬립 β_body 를 **게이트 인덱스별로** 나눠 담는다.
+        # yaw_follow_ratio 와 같은 것을 재지만 순환 트랙에서 더 잘 읽힌다: 분모 2β 가 없고
+        # (circle 은 β 가 게이트마다 고정이라 비가 정보를 주지 않는다), "어느 게이트에서
+        # 횡이동으로 때우는가" 가 인덱스로 바로 나온다. 4단계 2차 진단에서 통과율 1.00 뒤에
+        # 숨어 있던 yaw-lock 을 드러낸 지표다 (CLAUDE.md β_body 표).
+        self._pass_slip: dict[int, deque[float]] = {}
 
     def _on_step(self) -> bool:
         for idx, info in enumerate(self.locals.get("infos", [])):
@@ -115,6 +121,10 @@ class RewardTermsCallback(BaseCallback):
             if info.get("gate_passed", False):
                 self._ep_passes[idx] = self._ep_passes.get(idx, 0) + 1
                 self._offsets.append(float(info.get("pass_offset", 0.0)))
+                g = int(info.get("pass_gate_idx", 0))
+                self._pass_slip.setdefault(g, deque(maxlen=self._window)).append(
+                    float(info.get("pass_slip", 0.0))
+                )
             else:
                 self._ep_passes.setdefault(idx, 0)
             if "episode" in info:  # Monitor 가 에피소드 종료 때만 넣는다
@@ -150,6 +160,16 @@ class RewardTermsCallback(BaseCallback):
             if self._offsets:
                 self.logger.record("rollout/pass_offset_mean", np.mean(self._offsets))
                 self.logger.record("rollout/pass_offset_max", np.max(self._offsets))
+            if self._pass_slip:
+                # deg 로 남긴다 — CLAUDE.md 의 β_body 표가 deg 이고, rad 로 보면 "86° 가 문제,
+                # 30° 는 정상" 같은 기준을 매번 환산해야 한다.
+                all_slip = [v for hist in self._pass_slip.values() for v in hist]
+                self.logger.record("rollout/pass_slip_deg", float(np.rad2deg(np.mean(all_slip))))
+                for g, hist in sorted(self._pass_slip.items()):
+                    if hist:
+                        self.logger.record(
+                            f"pass_slip_deg/gate{g}", float(np.rad2deg(np.mean(hist)))
+                        )
             if self._reasons:
                 for reason in self.REASONS:
                     share = np.mean([r == reason for r in self._reasons])
@@ -273,6 +293,40 @@ def _warm_start_expanded_obs(model: PPO, path: str, old_dim: int, new_dim: int) 
     print(f"[train] 입력층 확장: {', '.join(expanded)}")
 
 
+def _zero_obs_input_weights(model: PPO, dims: list[int], obs_dim: int) -> None:
+    """워밍스타트한 가중치에서 **특정 관측 차원의 입력 열만** 0 으로 되돌린다.
+
+    `_warm_start_expanded_obs` 의 "새 열은 0" 과 같은 기제인데 쓰는 상황이 다르다: 차원이
+    늘어난 게 아니라 **이전 단계에서 그 차원이 상수였던** 경우다.
+
+    4->5 가 그 경우다. 2~4단계 트랙은 게이트가 하나라 관측 16~19번(다음 게이트 상대 위치 3 +
+    상대 yaw 1)이 **항상 정확히 0** 이었다 (실측: 40 에피소드 전 구간 절대값 최대 0.0).
+    상수 입력에 붙은 가중치는 학습된 값이 아니라 신호를 한 번도 못 받은 잔여값이라, 5단계
+    트랙에서 그 차원이 (6, 6, 0, 1.57) 로 뛰면 첫 층에 큰 상수 바이어스를 꽂는 것과 같다.
+    실측으로 이게 4->5 붕괴의 절반이었다 (logs/warmstart_mask_circle_lap.txt, 8시드 결정론적):
+
+        원본 그대로      보상 −15.3 · 50스텝 · 0게이트   <- 지금까지 "행동 불일치"로 적어둔 절벽
+        16~19 만 0       보상 −13.4 · 183스텝 · 0게이트
+        + 요 상대화      보상  +1.4 · 209스텝 · 1게이트  <- 정상 보상 프로파일
+
+    0 으로 두면 t=0 정책이 이전 단계와 수치적으로 동일하고(그 차원이 0 이었으므로), 학습이
+    돌면서 그래디언트가 열을 0 에서 밀어낸다 — 입력 가중치라 영원히 0 에 머물지 않는다.
+    """
+    bad = [d for d in dims if not 0 <= d < obs_dim]
+    if bad:
+        raise ValueError(f"관측 차원 범위를 벗어난 값: {bad} (0..{obs_dim - 1})")
+
+    touched = []
+    with torch.no_grad():
+        for name, param in model.policy.named_parameters():
+            if param.ndim == 2 and param.shape[1] == obs_dim:
+                param[:, dims] = 0.0
+                touched.append(name)
+    if not touched:
+        raise ValueError(f"입력 차원이 {obs_dim} 인 층을 못 찾았다 — 신경망 구조를 확인할 것")
+    print(f"[train] 관측 {dims} 입력 가중치 0 초기화: {', '.join(touched)}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", type=int, default=1)
@@ -298,6 +352,9 @@ def main() -> None:
     # 워밍스타트 시 log_std 는 이전 단계 끝값(거의 0에 수렴)을 물려받는다. 새 항이 켜진
     # 단계에서는 그 좁은 분포로는 새 행동을 탐색하지 못해 이전 단계 해에 갇힌다.
     ap.add_argument("--reset-log-std", action="store_true", help="워밍스타트 시 log_std 를 다시 초기화")
+    # 이전 단계에서 값이 상수였던 관측 차원의 입력 가중치를 0 으로 되돌린다.
+    # 4->5 에서 `--zero-obs-dims 16 17 18 19` (다음 게이트 정보) — 근거는 함수 주석.
+    ap.add_argument("--zero-obs-dims", type=int, nargs="+", default=None)
     ap.add_argument("--perturb-init", action="store_true", help="에피소드 시작 상태 랜덤화")
     ap.add_argument("--out", type=str, default="runs")
     args = ap.parse_args()
@@ -347,6 +404,8 @@ def main() -> None:
             _warm_start_expanded_obs(model, args.init_from, old_dim, new_dim)
             print(f"[train] obs {old_dim} -> {new_dim}: 입력층 확장 (새 열 0 초기화)")
         model.set_random_seed(args.seed)
+        if args.zero_obs_dims:
+            _zero_obs_input_weights(model, list(args.zero_obs_dims), new_dim)
         if args.reset_log_std:
             with torch.no_grad():
                 model.policy.log_std.fill_(args.log_std_init)
