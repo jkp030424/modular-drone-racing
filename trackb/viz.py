@@ -15,21 +15,28 @@ import pybullet as p
 _FOV_DEG = 60.0
 
 
-def hide_debug_panels(env) -> None:
+def hide_debug_panels(env, keep_rgb_preview: bool = False) -> None:
     """좌우 디버그 패널(RGB/depth/segmentation 미리보기 + 파라미터 GUI)을 끈다.
 
     끄는 이유는 두 가지다. 화면 폭을 되찾아 기체가 커 보이고, 매 프레임 돌던 보조 렌더가
     사라져 GUI 재생이 실제 속도에 가까워진다. 학습에는 영향이 없다 (DIRECT 모드).
+
+    `keep_rgb_preview=True` 는 RGB 타일 **하나만** 남긴다 — `FPVCamera` 의 PiP 가 그
+    타일을 쓰기 때문이다 (그 클래스 주석). depth·segmentation 은 그대로 끄므로 보조 렌더
+    비용은 3분의 1 이다.
     """
     if not getattr(env, "GUI", False):
         return
-    for flag in (
+    flags = [
         p.COV_ENABLE_GUI,  # 좌측 파라미터 패널
-        p.COV_ENABLE_RGB_BUFFER_PREVIEW,
         p.COV_ENABLE_DEPTH_BUFFER_PREVIEW,
         p.COV_ENABLE_SEGMENTATION_MARK_PREVIEW,
-    ):
+    ]
+    for flag in flags:
         p.configureDebugVisualizer(flag, 0, physicsClientId=env.CLIENT)
+    p.configureDebugVisualizer(
+        p.COV_ENABLE_RGB_BUFFER_PREVIEW, 1 if keep_rgb_preview else 0, physicsClientId=env.CLIENT
+    )
 
 
 def set_camera(
@@ -295,6 +302,519 @@ class AttitudeAxes:
             # 이전 프레임 선이 남으므로(덮어쓰기가 안 돌아서) 길이 0 으로라도 갱신한다.
             vel = np.asarray(self.env.vel[0, :], dtype=float)
             self._line(3, pos, pos + vel * self.vel_seconds, self._VEL_COLOR)
+
+
+def optical_axis(rot_body_to_world: np.ndarray, uptilt: float) -> np.ndarray:
+    """카메라 광축(월드) — 동체 x축을 업틸트만큼 **위로** 젖힌 방향.
+
+    `GateEnv._camera_angle_to_gate` 가 `p_perc` 를 계산할 때 쓰는 식과 **글자 그대로 같아야
+    한다.** 여기가 어긋나면 화면은 A 를 보는데 벌점은 B 로 매겨지고, "게이트가 시야에
+    들어오는가" 를 눈으로 확인하는 목적 자체가 깨진다.
+
+    부호 함정: 동체 +y 는 **좌**이므로 +y 축 둘레의 오른손 회전은 기수를 **내린다**.
+    위로 젖히려면 −y 둘레라 `(cos θ, 0, +sin θ)` 다. 호버(R=I)에서는 업틸트 부호를
+    뒤집어도 화면이 위아래로만 갈려서 틀린 줄 모르기 쉽다.
+    """
+    return rot_body_to_world @ np.array([math.cos(uptilt), 0.0, math.sin(uptilt)])
+
+
+class FPVCamera:
+    """기체에 붙은 1인칭 카메라 — step 3 에서 GateNet 입력이 될 화면을 미리 본다.
+
+    **업틸트를 인자로 받는 이유.** 에피소드마다 20~50° 로 랜덤화되는 값이라(CLAUDE.md
+    "관측") 상수로 박으면 화면과 학습 조건이 어긋난다. 호출부가 **관측 21번째 차원의 값을
+    그대로** 넘기므로, 정책이 들은 각도와 화면에 그려지는 각도가 정의상 같다 —
+    `env._camera_uptilt` 를 직접 읽는 것보다 이쪽이 인코딩이 바뀌어도 안 깨진다.
+
+    **FOV 는 수평각으로 받는다.** PyBullet 의 `computeProjectionMatrixFOV` 는 **수직**
+    시야각을 받지만(실측: `P[1][1] = 1/tan(fov/2)`), 카메라 규격은 수평·대각으로 적히고
+    "옆으로 꺾인 게이트가 화면에 들어오는가" 를 정하는 것도 수평이다. 그래서 수평으로
+    받아 내부에서 환산한다: 4:3 에서 **수평 90° = 수직 73.7°**.
+    실기체 FPV 카메라(예: Caddx 계열)는 대각 150° 급이라 수평으로는 110~120° 쯤 되는데,
+    기본값을 90° 로 두는 이유는 (a) 광각일수록 게이트가 작게 찍혀 GateNet 입력으로는
+    불리하고, (b) 왜곡 보정 후 실제로 쓰는 화각이 그보다 좁기 때문이다. **실기체 렌즈가
+    확정되면 이 기본값을 실측으로 교체한다** (CLAUDE.md "미확정 사항" 의 카메라 항목).
+
+    **표시 방식 — GUI 안에서 PiP 는 불가능하다 (실측으로 폐기).**
+    `getCameraImage` 는 픽셀 배열만 돌려주고, PyBullet 에는 그 배열을 GUI 창 위에 겹쳐
+    그리는 API 가 없다. 한때 `COV_ENABLE_RGB_BUFFER_PREVIEW` 타일에 뜰 것으로 보고
+    PiP 라고 불렀으나 **화면에 나타나지 않는다** (macOS 실사용 확인). 렌더 자체는 정상이다 —
+    GUI/하드웨어 렌더가 고유색 1353 을 내므로(TinyRenderer 는 90) 픽셀은 진짜 GPU 출력이고,
+    문제는 **표시 경로**뿐이다. 그래서 1인칭을 화면에 겹쳐 보려면 아래 둘 중 하나다:
+
+    - 전체 화면(`fullscreen=True`): 메인 GUI 카메라를 기체 눈 위치로 옮긴다. 렌더를 새로
+      돌리지 않아 **공짜**지만, `resetDebugVisualizerCamera` 에는 FOV 인자가 없어
+      **수직 60° 고정**이다 (`_FOV_DEG`). `--fpv-fov` 가 무시되는 것이 버그가 아니라
+      PyBullet 의 제약이다. 실시간으로 봐야 할 때는 이쪽.
+    - **오프라인 녹화(`FrameRecorder`)**: 3인칭과 1인칭을 각각 렌더해 **우리가 직접 합성**
+      한다. PyBullet 이 못 겹쳐 주는 것을 numpy 로 겹치는 것이라 진짜 PiP 가 나오고, GUI 가
+      아예 필요 없어 헤드리스·원격에서도 돈다. 발표 영상은 이쪽이 정답이다.
+
+    **GUI 렌더 속도는 신뢰할 수 없다.** 같은 호출이 창이 앞에 있을 때와 뒤에 있을 때
+    10배 갈린다 (아래 표의 17.83 ms/스텝 vs 직접 측정 196.82 ms/호출). macOS 가 비활성
+    창의 렌더 루프를 조이기 때문으로 보이며, `getCameraImage` 가 그 루프와 동기화된다.
+    **녹화가 목적이면 GUI 를 쓰지 말 것** — DIRECT/TinyRenderer 는 640×480 에서 53 ms 로
+    일정하다.
+
+    **`every` 로 프레임을 건너뛴다.** 건너뛰어도 타일에는 마지막 이미지가 그대로 남으므로
+    화면이 깜빡이지 않고 갱신만 느려진다. 기본값 2 는 **실측**이다 (M1 · circle · GUI,
+    `logs/fpv_bench.txt`. 실시간 기준선은 정책 48Hz = 20.83 ms/스텝):
+
+    | 설정 | ms/스텝 | 실시간 배속 |
+    |---|---|---|
+    | 1인칭 없음 | 1.73 | 12.06× |
+    | PiP 256×192 `every=1` | 17.83 | **1.17×** |
+    | PiP 256×192 `every=2` | 9.07 | 2.30× |
+    | PiP 256×192 `every=4` | 5.83 | 3.57× |
+    | PiP 128×96 `every=1` | 12.49 | 1.67× |
+    | 전체 화면 | 1.89 | 11.02× |
+
+    `every=1` 은 여유가 17% 뿐이라 `--trail` 로 선이 쌓이거나 게이트가 많은 트랙이면
+    그대로 밀린다. 그래서 기본을 2(=24Hz 갱신, 영상용으로 충분)로 둔다.
+    **해상도를 줄여서 고치려 하지 말 것** — 128×96 으로 4분의 1을 줄여도 12.49ms 라,
+    비용은 픽셀 수가 아니라 **호출당 GPU 왕복**이 지배한다. 줄일 것은 호출 수다.
+
+    **카메라는 무게중심이 아니라 기수 앞에 둔다** (`nose_offset`). CoM 에 두면 near 평면
+    안쪽에 자기 프레임·프로펠러가 들어와 화면 가장자리를 먹는다. 실기체도 카메라는 기수에
+    달리므로 이쪽이 오히려 실제와 가깝다. 젖히는 것은 광축뿐이고 **장착 위치 오프셋은
+    동체 +x(기수) 방향**이다 — 실물 마운트와 같다.
+    """
+
+    def __init__(
+        self,
+        env,
+        fov_deg: float = 90.0,  # **수평** 시야각
+        width: int = 256,
+        height: int = 192,  # 4:3 — GUI 기본 창과 같은 비율
+        every: int = 2,  # 실측 기반 (위 표) — 1 은 실시간 여유가 17% 뿐이다
+
+        fullscreen: bool = False,
+        nose_offset: float = 0.06,  # Crazyflie 반경 0.045m 바로 바깥
+        near: float = 0.05,
+        far: float = 120.0,
+    ):
+        self.env = env
+        self.fov_deg = fov_deg
+        self.width = width
+        self.height = height
+        self.every = max(1, int(every))
+        self.fullscreen = fullscreen
+        self.nose_offset = nose_offset
+        self.near = near
+        self.far = far
+        self._calls = 0
+
+    def vertical_fov(self) -> float:
+        """수평 FOV -> PyBullet 이 받는 수직 FOV [deg]."""
+        aspect = self.width / self.height
+        return 2.0 * math.degrees(math.atan(math.tan(math.radians(self.fov_deg) / 2.0) / aspect))
+
+    def eye_and_axes(self, uptilt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(눈 위치, 광축, 상방) — 전부 월드 좌표."""
+        pos = np.asarray(self.env.pos[0, :], dtype=float)
+        rot = np.array(p.getMatrixFromQuaternion(self.env.quat[0, :])).reshape(3, 3)
+        forward = optical_axis(rot, uptilt)
+        # 광축에 수직인 상방. 동체 z 를 같은 각만큼 젖힌 것이라 롤이 화면에 그대로 반영된다.
+        up = rot @ np.array([-math.sin(uptilt), 0.0, math.cos(uptilt)])
+        eye = pos + rot[:, 0] * self.nose_offset  # 장착 위치는 기수(동체 +x)
+        return eye, forward, up
+
+    def view_proj(self, uptilt: float, width: int | None = None, height: int | None = None):
+        """(뷰 행렬, 투영 행렬) — 오프라인 렌더(`FrameRecorder`)가 쓴다.
+
+        해상도를 인자로 받는 이유는 **종횡비가 투영에 들어가기 때문**이다. 녹화 인셋은
+        `self.width/height` 보다 크게 뽑는 일이 많은데, 비를 유지하지 않으면 수평 FOV 가
+        조용히 달라져 "화면에 들어오는가" 의 기준이 바뀐다.
+        """
+        w = self.width if width is None else width
+        h = self.height if height is None else height
+        eye, forward, up = self.eye_and_axes(uptilt)
+        view = p.computeViewMatrix(
+            cameraEyePosition=eye.tolist(),
+            cameraTargetPosition=(eye + forward).tolist(),
+            cameraUpVector=up.tolist(),
+        )
+        # 수직 FOV 는 **가로:세로 비가 같을 때만** 그대로 쓸 수 있다. 비가 달라지면
+        # 수평각을 보존하도록 다시 환산한다 (수평이 우리가 고정하려는 규격이다).
+        aspect = w / h
+        vfov = 2.0 * math.degrees(
+            math.atan(math.tan(math.radians(self.fov_deg) / 2.0) / aspect)
+        )
+        proj = p.computeProjectionMatrixFOV(vfov, aspect, self.near, self.far)
+        return view, proj
+
+    def render(
+        self, uptilt: float, width: int | None = None, height: int | None = None, shadow: bool = True
+    ) -> np.ndarray:
+        """1인칭 RGB 배열 (h, w, 3) uint8. **GUI 여부와 무관하게 돈다.**
+
+        렌더러는 연결 모드가 정한다 — DIRECT 에는 GL 컨텍스트가 없어
+        `ER_BULLET_HARDWARE_OPENGL` 을 줘도 TinyRenderer 로 조용히 떨어진다(실측: 두
+        렌더러의 출력·시간이 완전히 같다). 그러니 DIRECT 에서는 처음부터 TinyRenderer 를
+        명시해 "하드웨어로 도는 줄 알았다" 는 오해를 없앤다.
+        """
+        w = self.width if width is None else width
+        h = self.height if height is None else height
+        view, proj = self.view_proj(uptilt, w, h)
+        return render_rgb(self.env, view, proj, w, h, shadow=shadow)
+
+    def update(self, uptilt: float):
+        """전체 화면 모드에서 메인 GUI 카메라를 기체에 붙인다. 매 정책 스텝 호출.
+
+        `fullscreen=False` 면 **아무것도 하지 않는다** — GUI 위에 1인칭을 겹치는 경로가
+        PyBullet 에 없기 때문이다(클래스 주석). 그 경우 1인칭은 `FrameRecorder` 로 녹화해서
+        본다. 여기서 조용히 `getCameraImage` 를 돌리면 화면에는 아무 변화 없이 스텝당
+        수백 ms 만 태운다 — 그게 이전 구현이었다.
+        """
+        if not getattr(self.env, "GUI", False) or not self.fullscreen:
+            return None
+        skip = self._calls % self.every
+        self._calls += 1
+        if skip:
+            return None
+
+        eye, forward, _ = self.eye_and_axes(uptilt)
+        # 디버그 카메라는 (타깃, 거리, yaw, pitch) 로만 잡히므로 시선에서 역산한다.
+        # 규약은 실측으로 고정: fwd = (−sin yaw·cos pitch, cos yaw·cos pitch, sin pitch).
+        pitch = math.degrees(math.asin(float(np.clip(forward[2], -1.0, 1.0))))
+        yaw = math.degrees(math.atan2(-forward[0], forward[1]))
+        d = 1e-3  # 0 을 주면 시점이 정의되지 않는다. 눈 위치를 사실상 기체에 붙인다.
+        p.resetDebugVisualizerCamera(
+            cameraDistance=d,
+            cameraYaw=yaw,
+            cameraPitch=pitch,
+            cameraTargetPosition=(eye + forward * d).tolist(),
+            physicsClientId=self.env.CLIENT,
+        )
+        return None
+
+
+def render_rgb(env, view, proj, width: int, height: int, shadow: bool = True) -> np.ndarray:
+    """`getCameraImage` 한 장 -> (h, w, 3) uint8.
+
+    **렌더러를 연결 모드로 고른다.** DIRECT 에는 GL 컨텍스트가 없어 하드웨어 렌더를 줘도
+    TinyRenderer 로 떨어진다 (실측: DIRECT 에서 두 렌더러가 5.67 / 5.76 ms 에 픽셀까지
+    동일). GUI 에서는 하드웨어가 실제로 돌지만 **창이 앞에 있는지에 따라 10배 느려지므로**
+    녹화에는 DIRECT 를 쓴다.
+
+    세그멘테이션 마스크는 끈다 — 안 쓰는데 한 장 더 렌더하는 비용이다. (step 3 에서
+    GateNet 학습용 마스크가 필요해지면 그때 켠다. 그건 이 함수가 아니라 별도 경로다.)
+    """
+    renderer = p.ER_BULLET_HARDWARE_OPENGL if getattr(env, "GUI", False) else p.ER_TINY_RENDERER
+    img = p.getCameraImage(
+        width,
+        height,
+        viewMatrix=view,
+        projectionMatrix=proj,
+        renderer=renderer,
+        shadow=1 if shadow else 0,
+        flags=p.ER_NO_SEGMENTATION_MASK,
+        physicsClientId=env.CLIENT,
+    )
+    # img[2] 는 빌드에 따라 평평한 리스트이거나 (h, w, 4) 배열이다. reshape 로 통일한다.
+    return np.reshape(np.asarray(img[2], dtype=np.uint8), (height, width, 4))[:, :, :3]
+
+
+def orbit_view(target, distance: float, yaw: float, pitch: float):
+    """`set_camera` 와 **같은 규약**의 3인칭 뷰 행렬 (오프라인 렌더용).
+
+    GUI 디버그 카메라와 같은 `computeViewMatrixFromYawPitchRoll(upAxisIndex=2)` 를 쓰므로,
+    `track_view_defaults` 가 낸 값을 그대로 넣으면 GUI 에서 보던 구도가 그대로 나온다 —
+    녹화본과 화면이 어긋나지 않는 것이 요점이다.
+    """
+    return p.computeViewMatrixFromYawPitchRoll(list(target), distance, yaw, pitch, 0.0, 2)
+
+
+def overlay_inset(
+    main: np.ndarray,
+    inset: np.ndarray,
+    margin: int = 16,
+    border: int = 2,
+    corner: str = "br",
+    border_color: tuple[int, int, int] = (255, 255, 255),
+) -> np.ndarray:
+    """PiP 합성 — `main` 위에 `inset` 을 모서리에 얹는다. PyBullet 이 못 하는 그 일이다.
+
+    테두리를 두르는 이유는 1인칭 화면의 하늘(흰색)과 3인칭 화면의 하늘이 같은 색이라,
+    경계가 없으면 **인셋이 어디까지인지 안 보이기** 때문이다. 발표 영상에서 특히 그렇다.
+    """
+    out = main.copy()
+    h, w = inset.shape[:2]
+    H, W = out.shape[:2]
+    if h + 2 * (margin + border) > H or w + 2 * (margin + border) > W:
+        raise ValueError(f"인셋 {w}×{h} 이 본 화면 {W}×{H} 에 안 들어간다 — 비율을 줄여라")
+    top = margin + border if corner[0] == "t" else H - margin - border - h
+    left = margin + border if corner[1] == "l" else W - margin - border - w
+    out[top - border : top + h + border, left - border : left + w + border] = border_color
+    out[top : top + h, left : left + w] = inset
+    return out
+
+
+def draw_segments(frame, view, proj, segments, colors, width: int = 3) -> np.ndarray:
+    """3D 선분을 이미지에 **직접 래스터라이즈**한다. `frame` 을 제자리에서 고친다.
+
+    **왜 `AttitudeAxes`(디버그 선)를 못 쓰는가.** `addUserDebugLine` 은 GUI 창에만 그려지고
+    `getCameraImage` 출력에는 **한 픽셀도 들어오지 않는다** (실측: 선을 두 개 추가해도
+    달라진 픽셀 0). 녹화는 오프라인 렌더라 디버그 항목이 원천적으로 안 보인다.
+
+    대안이 둘 있었는데 이쪽을 골랐다. 다른 하나는 얇은 상자를 **실제 바디로** 띄우는 것인데,
+    시뮬레이션에 바디를 추가하게 되고(충돌 없음이라도 리셋마다 재생성이 필요하다) 녹화가
+    물리에 손대지 않는다는 성질이 깨진다. 투영은 순수 후처리라 그 위험이 없다 —
+    `capture` 가 물리 상태를 **읽기만** 한다는 불변식이 유지된다.
+
+    near 평면 클리핑을 한다. 한 끝이 카메라 뒤로 가면 `clip.w < 0` 이라 나눗셈에서 부호가
+    뒤집혀 **선이 화면 반대편으로 튄다** — 추적 카메라에서 기체가 카메라를 스칠 때 실제로
+    일어난다. 두 끝이 다 뒤면 버리고, 하나만 뒤면 앞쪽 구간으로 잘라 그린다.
+    """
+    h, w = frame.shape[:2]
+    mat = np.array(proj).reshape(4, 4, order="F") @ np.array(view).reshape(4, 4, order="F")
+    near = 1e-3
+
+    def to_clip(pt):
+        return mat @ np.array([pt[0], pt[1], pt[2], 1.0])
+
+    for (a, b), color in zip(segments, colors):
+        ca, cb = to_clip(a), to_clip(b)
+        if ca[3] <= near and cb[3] <= near:
+            continue
+        if ca[3] <= near or cb[3] <= near:
+            # w 는 t 에 대해 선형이라 near 를 지나는 지점을 닫힌 식으로 구할 수 있다.
+            t = (near - ca[3]) / (cb[3] - ca[3])
+            if ca[3] <= near:
+                ca = ca + t * (cb - ca)
+            else:
+                cb = ca + t * (cb - ca)
+        pts = []
+        for c in (ca, cb):
+            ndc = c[:2] / c[3]
+            pts.append((( ndc[0] + 1.0) * 0.5 * w, (1.0 - ndc[1]) * 0.5 * h))
+        (x0, y0), (x1, y1) = pts
+        n = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+        n = min(n, 4 * max(w, h))  # 화면 밖으로 길게 뻗은 선에서 표본 수가 폭주하지 않게
+        xs = np.round(np.linspace(x0, x1, n)).astype(int)
+        ys = np.round(np.linspace(y0, y1, n)).astype(int)
+        r = max(1, width) // 2
+        for dx in range(-r, r + 1):
+            for dy in range(-r, r + 1):
+                px, py = xs + dx, ys + dy
+                ok = (px >= 0) & (px < w) & (py >= 0) & (py < h)
+                frame[py[ok], px[ok]] = color
+    return frame
+
+
+def body_axis_segments(env, length: float = 0.5, vel_seconds: float = 0.2, velocity: bool = True):
+    """`AttitudeAxes` 와 **같은 기하**의 선분 목록 — 녹화용. (segments, colors) 를 돌려준다.
+
+    색 규약도 같다 (x 빨강 · y 초록 · z 파랑 · 속도 노랑). GUI 로 보던 것과 녹화본이
+    달라 보이면 안 되므로 상수를 `AttitudeAxes` 에서 그대로 가져온다.
+
+    **속도를 마지막에 둔다 — 겹칠 때 노랑이 위로 오게.** 사이드슬립이 0 이면 속도 벡터가
+    동체 x 축과 같은 방향이라 두 선이 포개진다. 그때 노랑이 빨강을 덮는 것이 읽기 좋다
+    ("축과 속도가 하나로 보이면 정렬") — 반대로 그리면 빨강 0.5m 가 노랑을 가려서
+    정렬됐는지 속도가 0 인지 구분이 안 된다.
+    """
+    pos = np.asarray(env.pos[0, :], dtype=float)
+    rot = np.array(p.getMatrixFromQuaternion(env.quat[0, :])).reshape(3, 3)
+    segments = [(pos, pos + rot[:, i] * length) for i in range(3)]
+    colors = [tuple(int(255 * c) for c in col) for col in AttitudeAxes._AXIS_COLORS]
+    if velocity:
+        vel = np.asarray(env.vel[0, :], dtype=float)
+        segments.append((pos, pos + vel * vel_seconds))
+        colors.append(tuple(int(255 * c) for c in AttitudeAxes._VEL_COLOR))
+    return segments, colors
+
+
+class FrameRecorder:
+    """에피소드를 PNG 연속 프레임으로 녹화한다 — **GUI 없이** 돈다.
+
+    **왜 GUI 가 아니라 이쪽인가.** 목적이 "게이트가 시야에 얼마나 들어오는지 눈으로 확인"
+    과 발표 영상이라 실시간일 필요가 없다. 그리고 GUI 경로에는 두 가지 결함이 있다:
+    (a) PyBullet 에 픽셀 배열을 창 위에 겹치는 API 가 없어 PiP 가 원천적으로 불가능하고,
+    (b) GUI 렌더 시간이 창의 포커스 상태에 따라 10배 흔들린다 (`FPVCamera` 주석).
+    DIRECT 로 내려오면 둘 다 사라진다 — 합성은 우리가 numpy 로 하고, 640×480 렌더가
+    53 ms 로 일정하다. 헤드리스 서버에서도 그대로 돈다는 것은 덤이다
+    (CLAUDE.md "렌더링" 의 OpenGL 블로커가 Track B 에 없는 이유와 같은 성질).
+
+    **레이아웃 3종.** `pip` 는 3인칭 본화면 + 1인칭 인셋(기본), `fpv` 는 1인칭 전체,
+    `chase` 는 3인칭만이다. GateNet 입력을 볼 때는 `fpv`, 발표에는 `pip` 가 낫다.
+
+    **비용 (실측, M1 · circle · DIRECT/TinyRenderer, 그림자 켬):**
+
+    | 해상도 | ms/프레임 |
+    |---|---|
+    | 256×192 | 8.9 |
+    | 640×480 | 53.4 (그림자 끄면 50.9) |
+    | 960×720 | 124.4 |
+
+    기본 640×480 · 1441 스텝(5b 한 랩 세트)이면 3인칭+인셋 합쳐 **1분 30초쯤** 걸린다.
+    960×720 은 2.4배다. `every` 로 솎으면 그만큼 줄지만 **영상이 끊겨 보이므로**
+    (48Hz 정책에서 every=2 면 24fps) 화질보다 프레임률을 먼저 지키는 쪽을 권한다.
+
+    **PNG 를 먼저 쓰고 나중에 합친다 — 스트리밍 인코딩이 아니다.** `imageio-ffmpeg` 로
+    mp4 를 바로 쓸 수도 있지만 그러면 (a) 인코더가 죽으면 그때까지의 녹화가 통째로 날아가고
+    (수 분짜리 롤아웃이다), (b) 코덱·프레임률을 바꾸려면 시뮬을 다시 돌려야 한다.
+    PNG 는 무손실이라 같은 프레임으로 몇 번이고 다시 합칠 수 있다.
+    `finish(mp4=True)` 가 `imageio-ffmpeg` 번들 바이너리로 합치고, 확인용 GIF 는 PIL 로
+    굽는다 (`gif=True`). 발표에는 mp4, 채팅에 붙여 볼 때만 GIF 다.
+    """
+
+    def __init__(
+        self,
+        env,
+        out_dir,
+        fpv: "FPVCamera",
+        width: int = 640,
+        height: int = 480,
+        layout: str = "pip",
+        inset_frac: float = 0.30,
+        every: int = 1,
+        shadow: bool = True,
+        follow: float | None = None,
+        cam: dict | None = None,
+        fps: int = 48,
+        axes: bool = False,
+        axes_length: float = 0.5,
+        axes_width: int = 3,
+        vel_seconds: float = 0.2,
+    ):
+        from pathlib import Path
+
+        if layout not in ("pip", "fpv", "chase"):
+            raise ValueError(f"layout 은 pip|fpv|chase — 받은 값 {layout!r}")
+        self.env = env
+        self.dir = Path(out_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.fpv = fpv
+        self.width, self.height = width, height
+        self.layout = layout
+        self.every = max(1, int(every))
+        self.shadow = shadow
+        self.follow = follow
+        self.cam = cam
+        self.fps = fps
+        # 축은 3인칭 화면에만 그린다. 1인칭은 시점이 기체 자신이라 축 세 개가 화면 중앙
+        # 한 점에서 뻗어 나와 시야만 가린다 (속도 벡터도 거의 정면 한 점이다).
+        self.axes = axes and layout in ("pip", "chase")
+        self.axes_length = axes_length
+        self.axes_width = axes_width
+        self.vel_seconds = vel_seconds
+        # 인셋도 4:3 을 지킨다 — 비가 바뀌면 수평 FOV 가 조용히 달라진다(`view_proj`).
+        self.inset_w = int(width * inset_frac) // 2 * 2
+        self.inset_h = self.inset_w * 3 // 4
+        self._calls = 0
+        self._written = 0
+        self._paths: list = []
+
+    def _chase_view(self):
+        """3인칭 뷰 — 추적이면 기체를 따라가고, 아니면 트랙 전체 고정 구도."""
+        cam = self.cam if self.cam is not None else track_view_defaults(self.env)
+        if self.follow is not None:
+            target = np.asarray(self.env.pos[0, :], dtype=float)
+            return orbit_view(target, self.follow, cam["yaw"], cam["pitch"])
+        return orbit_view(cam["target"], cam["distance"], cam["yaw"], cam["pitch"])
+
+    def capture(self, uptilt: float) -> None:
+        """현재 상태를 한 프레임 저장한다. 매 정책 스텝 호출 (내부에서 `every` 로 솎는다)."""
+        skip = self._calls % self.every
+        self._calls += 1
+        if skip:
+            return
+
+        if self.layout == "fpv":
+            frame = self.fpv.render(uptilt, self.width, self.height, shadow=self.shadow)
+        else:
+            proj = p.computeProjectionMatrixFOV(
+                _FOV_DEG, self.width / self.height, 0.1, 1000.0
+            )
+            view = self._chase_view()
+            frame = render_rgb(
+                self.env, view, proj, self.width, self.height, shadow=self.shadow
+            )
+            if self.axes:
+                segs, cols = body_axis_segments(
+                    self.env, self.axes_length, self.vel_seconds
+                )
+                draw_segments(frame, view, proj, segs, cols, self.axes_width)
+            if self.layout == "pip":
+                inset = self.fpv.render(
+                    uptilt, self.inset_w, self.inset_h, shadow=self.shadow
+                )
+                frame = overlay_inset(frame, inset)
+
+        from PIL import Image
+
+        path = self.dir / f"frame_{self._written:05d}.png"
+        Image.fromarray(frame).save(path)
+        self._paths.append(path)
+        self._written += 1
+
+    def finish(
+        self,
+        mp4: bool = True,
+        gif: bool = False,
+        gif_width: int = 480,
+        gif_max_frames: int = 600,
+        crf: int = 18,
+    ) -> dict:
+        """녹화를 마무리하고 요약을 돌려준다. mp4 로 합치고, `gif=True` 면 확인용 GIF 도 굽는다.
+
+        GIF 는 **확인용이지 발표용이 아니다** — 256색 팔레트라 체커 바닥에 밴딩이 생기고,
+        프레임이 많으면 수십 MB 가 된다. 그래서 가로를 줄이고 프레임 수에 상한을 둔다.
+
+        `-pix_fmt yuv420p` 는 취향이 아니라 **호환성**이다. libx264 기본값(yuv444p)은
+        QuickTime·PowerPoint·슬라이드 임베드에서 재생되지 않는다. 발표에 쓸 파일이라
+        이쪽이 기본값이어야 한다.
+        """
+        out_fps = self.fps / self.every
+        info = {
+            "frames": self._written,
+            "dir": str(self.dir),
+            "fps": out_fps,
+        }
+        if mp4 and self._written:
+            import subprocess
+
+            from imageio_ffmpeg import get_ffmpeg_exe
+
+            mp4_path = self.dir.with_suffix(".mp4")
+            cmd = [
+                get_ffmpeg_exe(), "-y",
+                "-framerate", f"{out_fps:g}",
+                "-i", str(self.dir / "frame_%05d.png"),
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf),
+                str(mp4_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                # 죽이지 않는다 — PNG 는 이미 다 있으니 명령줄만 주면 사람이 다시 합칠 수 있다.
+                info["mp4_error"] = proc.stderr.strip().splitlines()[-1:] or ["(stderr 비어 있음)"]
+                info["ffmpeg"] = " ".join(cmd)
+            else:
+                info["mp4"] = str(mp4_path)
+                info["mp4_mb"] = round(mp4_path.stat().st_size / 1e6, 1)
+        if gif and self._paths:
+            from PIL import Image
+
+            step = max(1, len(self._paths) // gif_max_frames)
+            picks = self._paths[::step]
+            imgs = []
+            for pth in picks:
+                im = Image.open(pth).convert("RGB")
+                if im.width != gif_width:
+                    im = im.resize((gif_width, im.height * gif_width // im.width), Image.BILINEAR)
+                imgs.append(im)
+            gif_path = self.dir.with_suffix(".gif")
+            imgs[0].save(
+                gif_path,
+                save_all=True,
+                append_images=imgs[1:],
+                duration=int(1000 / out_fps * step),
+                loop=0,
+                optimize=True,
+            )
+            info["gif"] = str(gif_path)
+            info["gif_frames"] = len(imgs)
+        return info
 
 
 def frame_track(env, yaw: float = -50.0, pitch: float = -35.0) -> None:
