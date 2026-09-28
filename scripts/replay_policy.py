@@ -11,9 +11,10 @@ GUI는 발표 자료용이고 학습 루프와 무관하다 (CLAUDE.md "렌더�
     python scripts/replay_policy.py runs/stage5_5a_relyaw/final_model.zip --stage 5 \\
         --track trackb/config/tracks/circle_lap.yaml --gui --realtime --trail --episodes 3
 
-카메라는 **에피소드 리셋 뒤마다 다시 건다.** `BaseAviary.reset()` 의 `p.resetSimulation()` 이
-카메라·디버그 패널 설정·디버그 라인을 전부 되돌리기 때문에, 한 번만 잡아두면 두 번째
-에피소드부터 기본 시점으로 튄다 (수동으로 각도를 잡아둘 수 없는 것도 같은 이유다).
+카메라는 **첫 에피소드에 한 번만 건다.** `BaseAviary.reset()` 의 `p.resetSimulation()` 은
+디버그 라인은 지우지만 카메라는 건드리지 않으므로(실측), 매 에피소드 다시 거는 것은 복구가
+아니라 덮어쓰기다 — 마우스로 잡아둔 시점이 에피소드마다 튀는 원인이 그것이었다.
+고정값으로 매번 되돌리려면 `--cam-lock`.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ def run_episode(
     follow: float | None = None,
     cam: dict | None = None,
     trail: Trail | None = None,
+    set_view: bool = False,
 ) -> dict:
     obs, _ = env.reset(seed=seed)
     inner = env.unwrapped
@@ -54,18 +56,27 @@ def run_episode(
     steps, total, passes = 0, 0.0, 0
     reason, laps = "unknown", 0
 
-    # **리셋 뒤에** 건다. BaseAviary.reset() 의 p.resetSimulation() 이 카메라·디버그 패널
-    # 설정·디버그 라인을 전부 되돌리므로, 한 번만 잡아두면 두 번째 에피소드부터 튄다.
+    # **카메라는 `set_view` 일 때만 건다 — 보통 그 창의 첫 에피소드 한 번이다.**
+    # `BaseAviary.reset()` 의 `p.resetSimulation()` 은 디버그 라인은 지우지만 **카메라는
+    # 건드리지 않는다** (실측: reset 2초 뒤까지 d/yaw/pitch/target 그대로). 그래서 매
+    # 에피소드 다시 거는 것은 복구가 아니라 **덮어쓰기**이고, 사용자가 마우스로 잡아둔
+    # 시점을 스크립트가 도로 뺏는다 — "에피소드마다 시점이 튄다" 의 진짜 원인이 이것이었다
+    # (예전 `frame_track(inner)` 도 같은 자리에서 같은 일을 했다).
+    # 매번 고정값으로 되돌리고 싶으면 `--cam-lock`.
     if inner.GUI:
+        # 패널 플래그는 카메라를 움직이지 않으므로 매번 불러도 무해하다 (멱등).
         hide_debug_panels(inner)
         if cam is None:
             cam = track_view_defaults(inner)
-        # 추적 카메라도 매 스텝 갱신하지만, 첫 프레임이 기본 시점으로 번쩍이지 않게
-        # 여기서도 한 번 잡아둔다.
-        if follow is None:
-            set_camera(inner, **cam)
-        else:
-            follow_drone(inner, distance=follow, yaw=cam["yaw"], pitch=cam["pitch"])
+        if set_view:
+            if follow is None:
+                set_camera(inner, **cam)
+            else:
+                # 추적 카메라는 매 스텝 갱신하지만, 첫 프레임이 기본 시점으로 번쩍이지
+                # 않게 여기서도 한 번 잡아둔다.
+                follow_drone(inner, distance=follow, yaw=cam["yaw"], pitch=cam["pitch"])
+    # 디버그 라인은 리셋에서 실제로 지워지므로(id 가 0 부터 다시 나온다) 내부 상태도
+    # 같이 비운다. 안 비우면 다음 에피소드 첫 선이 이전 에피소드 끝점에서 그어진다.
     if trail is not None:
         trail.clear()
         trail.add(start)
@@ -119,6 +130,11 @@ def main() -> None:
     ap.add_argument(
         "--cam-target", type=float, nargs=3, default=None, metavar=("X", "Y", "Z"),
         help="고정 카메라가 바라보는 점 [m]",
+    )
+    ap.add_argument(
+        "--cam-lock", action="store_true",
+        help="에피소드마다 카메라를 고정값으로 되돌린다 (기본: 첫 에피소드에만 걸고 "
+             "이후에는 마우스로 잡은 시점을 그대로 둔다)",
     )
     ap.add_argument("--trail", action="store_true", help="비행 궤적을 선으로 남긴다 (논문 Figure 용)")
     ap.add_argument(
@@ -186,6 +202,9 @@ def main() -> None:
                     follow=args.follow_distance if args.follow else None,
                     cam=cam,
                     trail=trail,
+                    # 이 창(=이 env)의 첫 에피소드에만 건다. 구간이 바뀌면 env 를 새로
+                    # 만들어 GUI 창도 새로 열리므로 그때 다시 한 번 걸어야 한다.
+                    set_view=(i == 0 or args.cam_lock),
                 )
             )
             r = results[-1]
