@@ -213,6 +213,90 @@ class Trail:
         self._prev = pos.copy()
 
 
+class AttitudeAxes:
+    """드론 동체 좌표축(+ 속도 벡터)을 매 스텝 갱신하며 그린다 — 발표 영상용.
+
+    **왜 필요한가.** Crazyflie 는 대각 0.09m 라 트랙 전체를 담는 시점에서 기체가 몇
+    픽셀짜리 점이 되고, 자세는 아예 안 보인다. 축을 기체 크기로 그리면 같은 문제라
+    길이를 **따로** 준다 (`length`, 기본 0.5m — 게이트 내경 1.5m 대비 1/3).
+
+    **기수 축(빨강)과 속도 벡터(노랑) 사이 각이 곧 사이드슬립 β_body 다.** `p_slip` 이
+    벌하는 것이 정확히 이 벌어짐이고(CLAUDE.md "8번째 항 p_slip"), 두 선을 같이 띄우면
+    "게이트는 보는데 옆으로 난다" 가 화면에서 한눈에 보인다 — 4단계 2차 진단에서 표의
+    β_body 86° 로만 읽던 것이다.
+
+    엄밀히는 `p_slip` 의 β_body = `atan2(v_by, v_bx)` 로 **동체 xy 평면에 투영한** 각이고,
+    화면의 두 선 사이 각은 3D 각이라 수직 성분이 클 때 더 크게 보인다. 눈으로 보는
+    용도이므로 그대로 두되, 숫자가 필요하면 `info["pass_slip"]` 을 본다.
+
+    **`replaceItemUniqueId` 로 같은 선을 덮어쓴다.** 매 스텝 새로 만들면 48Hz × 4선이라
+    10초에 1,920개의 디버그 항목이 쌓여 GUI 가 실시간 재생 속도를 못 맞춘다. 덮어쓰면
+    항목 수가 4개로 고정된다.
+
+    **리셋 뒤에는 `clear()` 가 필요하다.** `BaseAviary.reset()` 의 `p.resetSimulation()`
+    이 디버그 항목을 실제로 지우므로(`Trail` 주석과 같은 이유) 들고 있던 id 는 무효가
+    된다. 무효 id 로 덮어쓰면 그 호출이 조용히 새 항목을 만들어 개수가 다시 늘어난다.
+    """
+
+    # 관례: x(전방)=빨강, y(좌)=초록, z(상)=파랑. 속도는 축과 구분되게 노랑.
+    _AXIS_COLORS = ((1.0, 0.1, 0.1), (0.1, 0.9, 0.1), (0.2, 0.4, 1.0))
+    _VEL_COLOR = (1.0, 0.9, 0.0)
+
+    def __init__(
+        self,
+        env,
+        length: float = 0.5,
+        width: float = 3.0,
+        show_velocity: bool = True,
+        # 속도는 길이가 아니라 **시간**으로 환산한다 — 선 끝이 "이 속도로 0.2초 뒤 위치"라
+        # 눈금 없이도 빠르기가 읽힌다. 4m/s 면 0.8m 로 축(0.5m)보다 길게 나온다.
+        vel_seconds: float = 0.2,
+    ):
+        self.env = env
+        self.length = length
+        self.width = width
+        self.show_velocity = show_velocity
+        self.vel_seconds = vel_seconds
+        self._ids: list[int] = []
+
+    def clear(self) -> None:
+        """리셋으로 디버그 항목이 지워진 뒤 호출한다 (id 를 버리고 다음 호출에서 새로 만든다)."""
+        self._ids = []
+
+    def _line(self, slot: int, start, end, color) -> None:
+        kwargs = {}
+        if slot < len(self._ids):
+            kwargs["replaceItemUniqueId"] = self._ids[slot]
+        uid = p.addUserDebugLine(
+            list(start),
+            list(end),
+            lineColorRGB=list(color),
+            lineWidth=self.width,
+            lifeTime=0,
+            physicsClientId=self.env.CLIENT,
+            **kwargs,
+        )
+        if slot < len(self._ids):
+            self._ids[slot] = uid
+        else:
+            self._ids.append(uid)
+
+    def update(self) -> None:
+        """현재 자세·속도로 선을 갱신한다. 매 스텝 호출."""
+        if not getattr(self.env, "GUI", False):
+            return
+        pos = np.asarray(self.env.pos[0, :], dtype=float)
+        # quat -> 3×3. 열이 각각 동체 x·y·z 축의 월드 표현이다 (`GateEnv` 가 쓰는 것과 동일).
+        rot = np.array(p.getMatrixFromQuaternion(self.env.quat[0, :])).reshape(3, 3)
+        for axis in range(3):
+            self._line(axis, pos, pos + rot[:, axis] * self.length, self._AXIS_COLORS[axis])
+        if self.show_velocity:
+            # 정지 상태에서는 길이 0 인 선이 되어 화면에서 사라진다 — 그리기를 건너뛰면
+            # 이전 프레임 선이 남으므로(덮어쓰기가 안 돌아서) 길이 0 으로라도 갱신한다.
+            vel = np.asarray(self.env.vel[0, :], dtype=float)
+            self._line(3, pos, pos + vel * self.vel_seconds, self._VEL_COLOR)
+
+
 def frame_track(env, yaw: float = -50.0, pitch: float = -35.0) -> None:
     """게이트와 시작점을 모두 담도록 카메라 거리·타깃을 잡는다 (고정 카메라).
 

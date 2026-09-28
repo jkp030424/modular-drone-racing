@@ -10,6 +10,10 @@ GUI는 발표 자료용이고 학습 루프와 무관하다 (CLAUDE.md "렌더�
     # 발표 영상 — 트랙 전체 고정 시점 + 궤적, 실시간 속도
     python scripts/replay_policy.py runs/stage5_5a_relyaw/final_model.zip --stage 5 \\
         --track trackb/config/tracks/circle_lap.yaml --gui --realtime --trail --episodes 3
+    # 자세 축 + 속도 벡터 (사이드슬립을 눈으로 — 빨강 기수축과 노랑 속도선의 벌어짐이 β_body)
+    python scripts/replay_policy.py runs/stage5_5a_relyaw/final_model.zip --stage 5 \\
+        --track trackb/config/tracks/circle_lap.yaml --gui --realtime --follow \\
+        --axes --axes-length 0.8
 
 카메라는 **첫 에피소드에 한 번만 건다.** `BaseAviary.reset()` 의 `p.resetSimulation()` 은
 디버그 라인은 지우지만 카메라는 건드리지 않으므로(실측), 매 에피소드 다시 거는 것은 복구가
@@ -28,7 +32,14 @@ from stable_baselines3 import PPO
 
 from trackb.envs.gate_env import GateEnv, InitPerturb, default_track_path
 from trackb.envs.policy_repeat import PolicyRepeatWrapper
-from trackb.viz import Trail, follow_drone, hide_debug_panels, set_camera, track_view_defaults
+from trackb.viz import (
+    AttitudeAxes,
+    Trail,
+    follow_drone,
+    hide_debug_panels,
+    set_camera,
+    track_view_defaults,
+)
 
 # GateEnv._termination_reason 의 사유 문자열 -> 출력용 한글.
 _REASON_KO = {
@@ -48,6 +59,7 @@ def run_episode(
     follow: float | None = None,
     cam: dict | None = None,
     trail: Trail | None = None,
+    axes: AttitudeAxes | None = None,
     set_view: bool = False,
 ) -> dict:
     obs, _ = env.reset(seed=seed)
@@ -80,6 +92,10 @@ def run_episode(
     if trail is not None:
         trail.clear()
         trail.add(start)
+    # 축도 같은 이유로 비운다 — 리셋이 디버그 항목을 지워서 들고 있던 id 가 무효다.
+    if axes is not None:
+        axes.clear()
+        axes.update()
 
     while True:
         # deterministic=True — 재생은 정책 평균만 본다. 탐색 노이즈는 학습용이다.
@@ -90,6 +106,8 @@ def run_episode(
         passes += int(info.get("gate_passed", False))
         if trail is not None:
             trail.add(inner.pos[0, :])
+        if axes is not None:
+            axes.update()
         if inner.GUI and follow is not None:
             follow_drone(inner, distance=follow, yaw=cam["yaw"], pitch=cam["pitch"])
         if realtime:
@@ -142,6 +160,19 @@ def main() -> None:
         help="궤적 색 0~1 (기본: 주황)",
     )
     ap.add_argument("--trail-width", type=float, default=2.5, help="궤적 선 두께 [px]")
+    # 자세 축. 기체(대각 0.09m)에 맞춰 그리면 안 보이므로 길이를 따로 받는다.
+    ap.add_argument(
+        "--axes", action="store_true",
+        help="동체 좌표축을 그린다 (x=빨강 전방 · y=초록 좌 · z=파랑 상)",
+    )
+    ap.add_argument("--axes-length", type=float, default=0.5, help="축 길이 [m]")
+    ap.add_argument("--axes-width", type=float, default=3.0, help="축 선 두께 [px]")
+    ap.add_argument(
+        "--no-velocity", action="store_true",
+        help="--axes 에서 속도 벡터(노랑)를 빼고 축만 그린다",
+    )
+    # 속도는 길이가 아니라 시간으로 환산한다 — 선 끝이 "그 속도로 이만큼 뒤의 위치" 다.
+    ap.add_argument("--vel-seconds", type=float, default=0.2, help="속도 벡터 길이 = 속도 × 이 값 [s]")
     ap.add_argument("--episodes", type=int, default=1, help="교란 없이 돌릴 에피소드 수")
     ap.add_argument("--perturbed", type=int, default=0, help="교란을 켜고 추가로 돌릴 에피소드 수")
     ap.add_argument("--perturb", action="store_true", help="--episodes 전부를 교란으로 돌린다")
@@ -190,6 +221,18 @@ def main() -> None:
             if args.trail and args.gui
             else None
         )
+        # 축도 디버그 라인이라 GUI 에서만 의미가 있다.
+        axes = (
+            AttitudeAxes(
+                env.unwrapped,
+                length=args.axes_length,
+                width=args.axes_width,
+                show_velocity=not args.no_velocity,
+                vel_seconds=args.vel_seconds,
+            )
+            if args.axes and args.gui
+            else None
+        )
 
         results = []
         for i in range(count):
@@ -202,6 +245,7 @@ def main() -> None:
                     follow=args.follow_distance if args.follow else None,
                     cam=cam,
                     trail=trail,
+                    axes=axes,
                     # 이 창(=이 env)의 첫 에피소드에만 건다. 구간이 바뀌면 env 를 새로
                     # 만들어 GUI 창도 새로 열리므로 그때 다시 한 번 걸어야 한다.
                     set_view=(i == 0 or args.cam_lock),
