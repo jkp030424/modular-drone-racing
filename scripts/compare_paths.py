@@ -41,8 +41,13 @@ TERM_ORDER = [
 ]
 
 
-def rollout(env, act_fn, seed: int, std: float, rng: np.random.Generator) -> dict:
-    """한 에피소드를 끝까지 돌리고 항별 누적과 종료 사유를 돌려준다."""
+def rollout(env, act_fn, seed: int, std, rng: np.random.Generator) -> dict:
+    """한 에피소드를 끝까지 돌리고 항별 누적과 종료 사유를 돌려준다.
+
+    `std` 는 스칼라 또는 **길이 4 벡터**다 (`[c, ωx, ωy, ωz]`). 벡터가 필요한 이유는 P2 가
+    추력 채널만 열기 때문이다 — 전 채널을 올리면 circle 앵커(+194.68)가 무너진다
+    (CLAUDE.md "탐색을 올리면 안 되는 단계다"). 스칼라로만 재면 그 비대칭이 안 보인다.
+    """
     obs, _ = env.reset(seed=seed)
     acc: dict[str, float] = {}
     total, steps = 0.0, 0
@@ -52,7 +57,7 @@ def rollout(env, act_fn, seed: int, std: float, rng: np.random.Generator) -> dic
 
     while True:
         action = np.asarray(act_fn(obs, env.unwrapped), dtype=float).reshape(1, 4)
-        if std > 0.0:
+        if np.any(np.asarray(std) > 0.0):
             # 학습 중 정책이 실제로 내보내는 것과 같은 가우시안 탐색 노이즈.
             action = np.clip(action + rng.normal(0.0, std, action.shape), -1.0, 1.0)
         obs, reward, terminated, truncated, info = env.step(action)
@@ -194,6 +199,12 @@ def main() -> None:
     ap.add_argument("--stage", type=int, default=2)
     ap.add_argument("--track", type=str, default=str(default_track_path()))
     ap.add_argument("--std", type=float, default=0.135, help="탐색 노이즈 (log_std_init=-2 상당)")
+    ap.add_argument(
+        "--std-thrust",
+        type=float,
+        default=None,
+        help="추력 채널(c)만 다른 노이즈로 둔다 (P2: 각속도는 --std 유지). 미지정이면 --std 공통",
+    )
     ap.add_argument("--episodes", type=int, default=5, help="노이즈 구간 평균 낼 에피소드 수")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument(
@@ -233,7 +244,14 @@ def main() -> None:
     # 내야 한다 — 한 에피소드만 보면 그 한 번의 β 를 트랙 전체로 착각한다. 시드가 경로마다
     # 같으므로 β 열은 경로 간 정렬돼 있다.
     det_n = args.episodes if env.unwrapped.BEARING_CEIL_DEG is not None else 1
-    for tag, std, n in [("결정론적", 0.0, det_n), (f"노이즈 std={args.std}", args.std, args.episodes)]:
+    # 채널별 노이즈 벡터 [c, ωx, ωy, ωz]. 추력만 열었을 때 circle 앵커가 버티는지가 P2 의
+    # 사전 확인 항목이라, 스칼라와 벡터를 같은 스크립트로 재야 비교가 된다.
+    noise = np.full(4, args.std, dtype=float)
+    noise_tag = f"std={args.std}"
+    if args.std_thrust is not None:
+        noise[0] = args.std_thrust
+        noise_tag = f"std c={args.std_thrust} / ω={args.std}"
+    for tag, std, n in [("결정론적", 0.0, det_n), (f"노이즈 {noise_tag}", noise, args.episodes)]:
         print(f"\n===== {tag} =====")
         print(f"{'경로':<14} {'누적보상':>10} {'스텝':>6} {'게이트':>6} {'랩':>4} {'종료':>14} {'중심오차':>8}   항별")
         rows = []

@@ -153,6 +153,91 @@ def test_init_perturb_varies_start_and_does_not_leak_progress():
     env.close()
 
 
+def test_bank_perturb_ramp_zero_reproduces_the_unperturbed_start():
+    """램프 0 에서 교란이 **완전히** 0 이어야 한다 — 워밍스타트 유효 조건이다.
+
+    5c 체크포인트는 `perturb_init: false` 로 학습됐다. 램프 0 지점의 초기 분포가 그것과
+    같지 않으면 첫 에피소드부터 off-distribution 이고, 그게 4->5 를 무너뜨린 −10 절벽과
+    같은 종류의 실패다 (CLAUDE.md "워밍스타트가 유효한 조건": 판정 기준은 보상 항 목록이
+    아니라 초기 분포의 보상). 그래서 뱅크뿐 아니라 위치·속도·요·고도까지 같이 0 이 된다.
+    """
+    plain = GateEnv(gui=False, curriculum_stage=2)
+    plain.reset(seed=7)
+    base_pos, base_rpy = plain.pos[0, :].copy(), plain.rpy[0, :].copy()
+    base_vel, base_ang = plain.vel[0, :].copy(), plain.ang_v[0, :].copy()
+    plain.close()
+
+    env = GateEnv(gui=False, curriculum_stage=2, init_perturb=InitPerturb())
+    env.set_bank_perturb_deg(0.0)
+    env.reset(seed=7)
+    assert env.pos[0, :] == pytest.approx(base_pos, abs=1e-9)
+    assert env.rpy[0, :] == pytest.approx(base_rpy, abs=1e-9)
+    assert env.vel[0, :] == pytest.approx(base_vel, abs=1e-9)
+    assert env.ang_v[0, :] == pytest.approx(base_ang, abs=1e-9)
+    env.close()
+
+
+def test_bank_perturb_total_tilt_stays_inside_the_recoverable_cone():
+    """**총** 뱅크각이 반경을 넘으면 안 된다 (롤·피치 독립 샘플링의 함정).
+
+    cos φ = cos(pitch)·cos(roll) 이므로 둘을 독립으로 ±60° 뽑으면 총 뱅크가 75.5° 까지
+    가고, 거기서는 천장 t2w·cos φ = 0.56 < 1 이라 **어떤 추력을 줘도 고도를 못 버틴다**.
+    그건 드릴이 아니라 (B) 영역의 즉사라 노출로서 아무 값이 없다. 상한 60° 의 천장은
+    1.125 > 1 이므로 "항상 복구 가능" 이 이 드릴의 전제다.
+
+    고도 가산도 같이 고정한다 — 5b circle 의 관측 2번(`p_gi.z`) 실측 상한 0.674m 를
+    넘으면 노출 구멍을 메우려다 **새 관측 분포 이동**을 만든다.
+    """
+    ceil_deg = 60.0
+    env = GateEnv(
+        gui=False, curriculum_stage=2, init_perturb=InitPerturb(bank=np.deg2rad(ceil_deg))
+    )
+    gate_z = float(env.TRACK.gates[0].position[2])
+    tilts = []
+    for seed in range(25):
+        env.reset(seed=seed)
+        roll, pitch = env.rpy[0, 0], env.rpy[0, 1]
+        tilts.append(np.degrees(np.arccos(np.cos(roll) * np.cos(pitch))))
+        assert env.pos[0, 2] - gate_z <= 0.674
+    assert max(tilts) <= ceil_deg + 1e-6
+    assert max(tilts) > 0.5 * ceil_deg, "상한 근처가 한 번도 안 나오면 드릴이 성립하지 않는다"
+    env.close()
+
+
+def test_bank_perturb_scales_everything_with_the_ramp():
+    """램프 중간값에서는 **모든** 성분이 비례해 줄어든다 (뱅크만 줄면 절벽이 남는다)."""
+    env = GateEnv(gui=False, curriculum_stage=2, init_perturb=InitPerturb())
+    gate_z = float(env.TRACK.gates[0].position[2])
+
+    def spread(deg: float) -> tuple[float, float]:
+        env.set_bank_perturb_deg(deg)
+        tilt, bump = [], []
+        for seed in range(12):
+            env.reset(seed=seed)
+            tilt.append(np.arccos(np.cos(env.rpy[0, 0]) * np.cos(env.rpy[0, 1])))
+            bump.append(env.pos[0, 2] - gate_z)
+        return float(np.max(tilt)), float(np.mean(bump))
+
+    half_tilt, half_bump = spread(30.0)
+    full_tilt, full_bump = spread(60.0)
+    assert half_tilt < full_tilt
+    assert half_bump < full_bump
+    # 상한을 넘겨 주면 상한으로 클립된다 (콜백 버그가 조용히 분포를 넓히지 않게).
+    env.set_bank_perturb_deg(500.0)
+    assert env._bank_perturb_deg == pytest.approx(60.0)
+    env.close()
+
+
+def test_set_bank_perturb_is_harmless_without_perturbation():
+    """교란이 꺼진 env 에서도 무해해야 한다 — 콜백이 트랙·설정을 몰라도 부를 수 있어야 한다
+    (`set_bearing_max_deg` 와 같은 규약)."""
+    env = GateEnv(gui=False, curriculum_stage=2)
+    env.set_bank_perturb_deg(60.0)
+    env.reset(seed=0)
+    assert env.pos[0, :] == pytest.approx(env.TRACK.start_position, abs=1e-9)
+    env.close()
+
+
 def _teleport_through_gate(env, gate_idx=0):
     """게이트 앞 -> 뒤로 순간이동시켜 통과를 한 스텝에 성립시킨다."""
     gate = env.TRACK.gates[gate_idx]

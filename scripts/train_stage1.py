@@ -227,6 +227,70 @@ class BearingCurriculumCallback(BaseCallback):
         return True
 
 
+class BankPerturbCurriculumCallback(BaseCallback):
+    """초기 뱅크 교란 범위를 **성공률에 따라** 0° -> 상한까지 넓힌다 (P1 뱅크 드릴).
+
+    `BearingCurriculumCallback` 과 같은 기제고(성공률 게이팅 · 창이 다 찼을 때만 판정 ·
+    올린 뒤 창 비우기), 다른 점은 **성공의 정의** 하나다.
+
+    **랩·`success` 로 셀 수 없다.** 3종 트랙 전부 `loop: true` 라 `success` 종료가 없고
+    (CLAUDE.md "순환 트랙에는 성공 신호가 없다"), 랩 완주로 게이팅하면 kidney·figure8 이
+    0 랩이라 램프가 **영원히 안 열린다** — 그런데 이 램프가 열려야 그 트랙이 낫는다는
+    순환이 된다. 통과율도 못 쓴다(순환 트랙에서 즉시 포화).
+
+    **이 드릴이 가르치는 것은 자세 회복이므로 "교란에서 살아남았는가" 가 성공이다.**
+    교란은 t=0 에 한 번 걸리고 회복은 0.3~0.5초 안에 끝나므로(_perturb_initial_state 의
+    낙하 모델), 1초(48스텝)를 넘겼으면 회복한 것이다. 트랙과 무관한 판정이라 혼합
+    커리큘럼에서 트랙별로 쪼갤 필요도 없다 — 재는 대상이 트랙 성능이 아니라 교란 복구다.
+
+    `timeout`/`success` 는 길이와 무관하게 성공으로 받는다 (짧은 트랙이 섞일 때를 위해서다 —
+    그 종료는 교란 때문에 죽은 것이 아니다).
+    """
+
+    FAILURES = ("crash", "out_of_bounds", "reverse_pass")
+
+    def __init__(
+        self,
+        ceil_deg: float,
+        step_deg: float = 10.0,
+        threshold: float = 0.8,
+        window: int = 100,
+        survive_steps: int = 48,  # 1초 @ 48Hz
+    ):
+        super().__init__()
+        self.ceil_deg = float(ceil_deg)
+        self.step_deg = float(step_deg)
+        self.threshold = float(threshold)
+        self.window = int(window)
+        self.survive_steps = int(survive_steps)
+        self.current_deg = 0.0
+        self._outcomes: deque[bool] = deque(maxlen=window)
+
+    def _on_training_start(self) -> None:
+        self._push()
+
+    def _push(self) -> None:
+        self.training_env.env_method("set_bank_perturb_deg", self.current_deg)
+
+    def _on_step(self) -> bool:
+        for info in self.locals.get("infos", []):
+            if "episode" not in info:
+                continue
+            reason = info.get("termination", "timeout")
+            length = int(info["episode"].get("l", 0))
+            self._outcomes.append(reason not in self.FAILURES or length >= self.survive_steps)
+
+        if len(self._outcomes) == self.window and self.current_deg < self.ceil_deg:
+            if float(np.mean(self._outcomes)) >= self.threshold:
+                self.current_deg = min(self.current_deg + self.step_deg, self.ceil_deg)
+                self._push()
+                self._outcomes.clear()
+                print(f"[curriculum] bank_perturb -> {self.current_deg:.0f}° @ {self.num_timesteps} steps")
+
+        self.logger.record("curriculum/bank_perturb_deg", self.current_deg)
+        return True
+
+
 class PerTrackStatsCallback(BaseCallback):
     """지표를 **트랙별로** 쪼개 남긴다 (5c 트랙 혼합 전용).
 
@@ -511,6 +575,35 @@ def _zero_obs_input_weights(model: PPO, dims: list[int], obs_dim: int) -> None:
     print(f"[train] 관측 {dims} 입력 가중치 0 초기화: {', '.join(touched)}")
 
 
+def _set_log_std(model: PPO, rate: float, thrust: float | None) -> None:
+    """탐색 노이즈를 **채널별로** 준다 — 추력만 올리고 각속도는 그대로 둔다 (P2).
+
+    CTBR 액션은 `[c, ω_x, ω_y, ω_z]` 라 0번이 추력이다 (CLAUDE.md "제어 인터페이스").
+
+    **왜 전 채널을 올리면 안 되는가.** 5c 혼합의 전제는 circle 앵커(+194.68 · 5랩)가
+    호버 어트랙터를 60배 눌러 놓는 것인데, 그 앵커가 std 에 급격히 의존한다 — 실측
+    det +194.8 → 0.05 에서 +85.7 → 0.135 에서 **+2.7** (logs/compare_paths_5c_preflight.txt).
+    전 채널을 열면 **앵커 자체가 사라져** 노출을 주려다 혼합의 전제를 깬다. 각속도 노이즈는
+    `p_rate`(유일한 제곱 항)와 `p_Δu` 를 통해 바닥 벌점도 가장 크게 올린다.
+
+    **왜 추력 채널은 올려야 하는가.** 뱅크 구간의 필요 Δc 가 노이즈 반경 밖이면 그 구간은
+    "기울기가 0인 구간" 과 똑같이 작동한다 (CLAUDE.md). 5c 의 −3.0(σ=0.0498) 기준 필요 Δc:
+    circle 40-50° 0.19 = 3.9σ · kidney 40-50° **0.57 = 11.3σ** · 50-60° 1.13 = 22.6σ.
+    닿지 않으므로 **스텝을 더 돌려도 안 된다.** σ ≥ 0.57/2 = 0.285 면 2σ 안에 들어오고,
+    ln(0.285) = −1.255 → **−1.25 (σ=0.2865, Δc 0.57 = 1.99σ)**.
+
+    교란 드릴(P1)이 그 구간을 **방문**하게 만들고, 이 노이즈가 그 구간에서 **다른 추력을
+    시도**하게 만든다. 둘 중 하나만 있으면 안 된다 — 방문하지 않으면 노이즈가 쓰일 데가
+    없고, 노이즈가 없으면 방문해도 같은 (틀린) 추력만 낸다.
+    """
+    with torch.no_grad():
+        model.policy.log_std.fill_(rate)
+        if thrust is not None:
+            model.policy.log_std[0] = thrust
+    std = model.policy.log_std.exp().detach().cpu().numpy()
+    print(f"[train] log_std 채널별: 추력 {std[0]:.4f} / 각속도 {std[1:].mean():.4f}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--stage", type=int, default=1)
@@ -534,6 +627,9 @@ def main() -> None:
     # p_crash(−10)를 넘겨 "즉시 추락"이 최적해가 된다 (실측: 에피소드 길이 57→32 로 수렴).
     # exp(-2)≈0.135 로 시작해 탐색은 남기되 지터가 보상 구조를 뒤집지 않게 한다.
     ap.add_argument("--log-std-init", type=float, default=-2.0)
+    # 추력 채널(0번)만 따로 주는 값. 근거는 `_set_log_std` 주석 — P1 드릴에서는 −1.25 다.
+    # 안 주면 전 채널이 --log-std-init 으로 간다 (이전 동작과 동일).
+    ap.add_argument("--log-std-thrust", type=float, default=None)
     ap.add_argument("--init-from", type=str, default=None, help="이전 단계 체크포인트에서 워밍스타트")
     # 워밍스타트 시 log_std 는 이전 단계 끝값(거의 0에 수렴)을 물려받는다. 새 항이 켜진
     # 단계에서는 그 좁은 분포로는 새 행동을 탐색하지 못해 이전 단계 해에 갇힌다.
@@ -542,6 +638,12 @@ def main() -> None:
     # 4->5 에서 `--zero-obs-dims 16 17 18 19` (다음 게이트 정보) — 근거는 함수 주석.
     ap.add_argument("--zero-obs-dims", type=int, nargs="+", default=None)
     ap.add_argument("--perturb-init", action="store_true", help="에피소드 시작 상태 랜덤화")
+    # P1 뱅크 드릴의 램프 **상한**. 0 에서 시작해 성공률 게이팅으로 여기까지 올라간다
+    # (BankPerturbCurriculumCallback). 60° 의 근거는 GateEnv._perturb_initial_state 주석 —
+    # 천장 t2w·cos60° = 1.125 > 1 로 복구 가능한 최대 구간이고, 필요 z 여유 0.55m 가
+    # 5b circle 의 관측 2번 실측 상한 0.674m 안에 들어가는 한계이기도 하다.
+    ap.add_argument("--bank-perturb-deg", type=float, default=60.0)
+    ap.add_argument("--z-bump", type=float, default=0.6, help="램프 상한에서의 시작 고도 가산 [m]")
     ap.add_argument("--out", type=str, default="runs")
     args = ap.parse_args()
 
@@ -552,11 +654,16 @@ def main() -> None:
 
     set_random_seed(args.seed)
     tracks = [Path(t) for t in args.track]
+    perturb = (
+        InitPerturb(bank=np.deg2rad(args.bank_perturb_deg), z_bump=args.z_bump)
+        if args.perturb_init
+        else None
+    )
     # env 는 전부 **기준 트랙**으로 만든다. 혼합이면 커리큘럼 콜백이 학습 시작 시점에 슬롯을
     # 배정한다 (set_track 은 reset 경계에서 적용되므로 배정받은 env 는 첫 에피소드만 기준
     # 트랙으로 돈다 — 8192스텝 버퍼에서 1441스텝 한 판이라 무시할 수 있다).
     env = make_vec_env(
-        make_env(args.stage, tracks[0], InitPerturb() if args.perturb_init else None),
+        make_env(args.stage, tracks[0], perturb),
         n_envs=args.n_envs,
         seed=args.seed,
         vec_env_cls=SubprocVecEnv if args.n_envs > 1 else None,
@@ -597,12 +704,13 @@ def main() -> None:
         if args.zero_obs_dims:
             _zero_obs_input_weights(model, list(args.zero_obs_dims), new_dim)
         if args.reset_log_std:
-            with torch.no_grad():
-                model.policy.log_std.fill_(args.log_std_init)
-        std = float(model.policy.log_std.exp().mean())
-        print(f"[train] warm start from {args.init_from} (std={std:.4f})")
+            _set_log_std(model, args.log_std_init, args.log_std_thrust)
+        print(f"[train] warm start from {args.init_from}")
     else:
         model = fresh_model()
+        # fresh 경로는 policy_kwargs 로 스칼라가 이미 들어갔다. 채널별 값은 그 위에 덮는다.
+        if args.log_std_thrust is not None:
+            _set_log_std(model, args.log_std_init, args.log_std_thrust)
 
     callbacks = [
         CheckpointCallback(
@@ -618,6 +726,11 @@ def main() -> None:
     if ceil_deg is not None:
         callbacks.append(BearingCurriculumCallback(ceil_deg))
         print(f"[train] 방위각 커리큘럼: 0° -> {ceil_deg:.0f}° (성공률 게이팅)")
+    # 교란이 켜졌을 때만 뱅크 램프를 붙인다. 안 붙이면 env 가 상한을 그대로 쓰므로
+    # (평가·재생과 같은 규약) 첫 에피소드부터 60° 절벽이 된다 — 콜백이 0 으로 내려놓는다.
+    if perturb is not None and args.bank_perturb_deg > 0:
+        callbacks.append(BankPerturbCurriculumCallback(args.bank_perturb_deg))
+        print(f"[train] 뱅크 교란 커리큘럼: 0° -> {args.bank_perturb_deg:.0f}° (생존률 게이팅)")
     if len(tracks) > 1:
         callbacks.append(TrackMixCurriculumCallback(tracks, args.n_envs))
         # 전체 평균은 circle 이 가리므로 트랙별 지표가 없으면 5c 는 사실상 관측 불가다.

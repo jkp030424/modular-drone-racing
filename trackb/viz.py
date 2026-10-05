@@ -704,20 +704,27 @@ class FrameRecorder:
         self._calls = 0
         self._written = 0
         self._paths: list = []
+        self._frozen_view = None
 
     def _chase_view(self):
         """3인칭 뷰 — 추적이면 기체를 따라가고, 아니면 트랙 전체 고정 구도."""
+        # 에필로그는 시점을 종료 순간에 못 박는다 (아래 `epilogue` 주석).
+        if self._frozen_view is not None:
+            return self._frozen_view
         cam = self.cam if self.cam is not None else track_view_defaults(self.env)
         if self.follow is not None:
             target = np.asarray(self.env.pos[0, :], dtype=float)
             return orbit_view(target, self.follow, cam["yaw"], cam["pitch"])
         return orbit_view(cam["target"], cam["distance"], cam["yaw"], cam["pitch"])
 
-    def capture(self, uptilt: float) -> None:
-        """현재 상태를 한 프레임 저장한다. 매 정책 스텝 호출 (내부에서 `every` 로 솎는다)."""
+    def capture(self, uptilt: float, force: bool = False) -> None:
+        """현재 상태를 한 프레임 저장한다. 매 정책 스텝 호출 (내부에서 `every` 로 솎는다).
+
+        `force` 는 솎기를 건너뛴다 (에필로그는 호출 쪽에서 이미 간격을 맞춰 부른다).
+        """
         skip = self._calls % self.every
         self._calls += 1
-        if skip:
+        if skip and not force:
             return
 
         if self.layout == "fpv":
@@ -747,6 +754,109 @@ class FrameRecorder:
         Image.fromarray(frame).save(path)
         self._paths.append(path)
         self._written += 1
+
+    def epilogue(
+        self,
+        uptilt: float,
+        seconds: float = 2.5,
+        freeze_seconds: float = 0.8,
+        ease_seconds: float = 0.6,
+        zoom: float = 1.8,
+        ground_pitch: float = -24.0,
+    ) -> int:
+        """에피소드 종료 **이후** 물리만 계속 돌리며 더 녹화한다. 저장한 프레임 수를 돌려준다.
+
+        **왜 `env.step()` 이 아닌가.** `step` 은 관측·보상·종료 판정을 다시 돌린다 —
+        이미 끝난 에피소드에 대해 그걸 돌리면 게이트 인덱스가 움직이거나 종료가 다시
+        발동할 수 있고, 무엇보다 정책 액션이 필요하다. 여기서 보고 싶은 것은
+        **추력이 끊긴 기체가 지면에 닿는 장면**이므로 `p.stepSimulation` 만 돌린다.
+        모터 힘을 안 걸므로 자유낙하 → 지면 충돌 → 안정 순서로 간다.
+
+        **프레임당 물리 스텝 수는 정책 스텝과 같게 맞춘다** (`PYB_STEPS_PER_CTRL ×
+        policy_step_substeps`). 안 맞추면 본편과 에필로그의 재생 속도가 달라져서,
+        느려지거나 빨라지는 것이 "충돌 연출" 처럼 보인다.
+
+        마지막에 `freeze_seconds` 만큼 끝 프레임을 복제한다 (정지 화면 — 발표에서
+        화면을 멈추고 설명할 시간을 준다).
+
+        **종료 표시(테두리 플래시·라벨)는 일부러 넣지 않는다.** 물리를 계속 돌려서
+        기체가 지면에 부딪히고 미끄러지는 것까지 보여주면 충돌은 그 자체로 읽힌다.
+        화면에 덧그린 표시는 영상을 설명하는 게 아니라 **가린다**.
+
+        **`ground_pitch` 로 시점을 수평 가까이 내리는 것이 이 함수에서 가장 중요한 한 줄이다.**
+        기본 3인칭은 위에서 −35° 로 내려다보는데, 그 각도에서는 **고도를 읽을 수 없다** —
+        지면에 누운 기체와 낮게 나는 기체가 똑같아 보인다. Crazyflie 는 팔 길이 4cm 라
+        몇 픽셀짜리 점이고 그림자도 체커 바닥에 묻혀서 접지 판단에 쓸 수 없다.
+        수평 쪽으로(−24°) 내려가면 지평선이 화면에 들어와 "바닥에 붙어 있다" 가 한눈에 읽힌다.
+
+        **더 내리면 안 된다 — 게이트가 시야를 막는다.** 게이트는 높이 2.1m 로 바닥에
+        서 있어서, 시점을 −9° 까지 내리면 카메라 눈높이가 게이트 중심(1.05m)과 같아져
+        프레임이 화면을 가로막는다 (kidney 103 실측: 주황 기둥이 화면 절반). −18° 도
+        게이트 윗변이 기체와 겹친다. −24° 가 지평선을 보여주면서 게이트를 화면 아래
+        가장자리로 밀어내는 값이다.
+        """
+        env = self.env
+        sub = int(getattr(env, "PYB_STEPS_PER_CTRL", 1)) * int(
+            getattr(env, "policy_step_substeps", 1)
+        )
+        out_fps = self.fps / self.every
+
+        # **시점을 종료 순간에 못 박는다 — 이게 없으면 에필로그가 헛수고다.**
+        # 추적 카메라(`--follow`)는 기체를 화면 중앙에 붙잡아 두므로, 충돌 후 기체가
+        # 튕기고 미끄러져도 화면에서는 제자리에 있는 것처럼 보인다 (움직이는 건 배경뿐).
+        # 실측: kidney 103 은 접지 후 2.5초 동안 **3.6m 를 미끄러진다** — 고정 시점에서만
+        # 그게 읽힌다. 거리를 `zoom` 배 물리는 이유도 그 3.6m 를 화면 안에 담기 위해서다.
+        cam = self.cam if self.cam is not None else track_view_defaults(env)
+        impact = np.asarray(env.pos[0, :], dtype=float)
+        d0 = self.follow if self.follow is not None else cam["distance"]
+        d1 = d0 * zoom
+
+        # **겨냥은 충돌 지점이 아니라 미끄러질 구간의 중간이다.** 충돌 지점에 맞추면
+        # 기체가 화면 중앙에서 출발해 한쪽 끝으로 빠져나가므로, 같은 화각으로 담으려면
+        # 카메라를 훨씬 더 빼야 하고 그러면 기체가 점만 해진다. 수평 속도 방향으로
+        # 미리 겨냥해 두면 기체가 화면을 가로질러 중앙 부근에서 멈춘다.
+        # 계수 0.2 는 실측에서 나온 값이다 — kidney 103 은 |v_xy|=3.25 로 접지해
+        # 2.5초에 3.6m 를 미끄러지는데, 0.2·2.5·3.25 = 1.63m 가 그 중점(1.8m)과 맞는다.
+        target = impact.copy()
+        target[:2] += np.asarray(env.vel[0, :2], dtype=float) * 0.2 * seconds
+        self._frozen_view = orbit_view(impact, d0, cam["yaw"], cam["pitch"])
+
+        n_frames = int(round(seconds * out_fps))
+        # 거리는 한 프레임에 갈아타지 않고 `ease_seconds` 동안 서서히 뺀다. 즉시 바꾸면
+        # 종료 프레임에서 화면이 툭 튀어 **컷 편집 실수처럼** 보인다 (시점을 못 박는 것
+        # 자체는 위 이유로 필요하므로, 튀는 것만 없앤다).
+        ramp = max(1, int(round(ease_seconds * out_fps)))
+        written0 = self._written
+
+        for k in range(n_frames):
+            for _ in range(sub * self.every):
+                p.stepSimulation(physicsClientId=env.CLIENT)
+            # `pos`/`quat`/`vel` 은 캐시라 물리만 돌리면 갱신되지 않는다. 안 부르면
+            # 축이 종료 시점에 얼어붙은 채로 남는다 (배경만 움직인다).
+            env._updateAndStoreKinematicInformation()
+            t = min(1.0, (k + 1) / ramp)
+            ease = t * t * (3.0 - 2.0 * t)  # smoothstep — 시작·끝 속도가 0이라 부드럽다
+            self._frozen_view = orbit_view(
+                impact + (target - impact) * ease,
+                d0 + (d1 - d0) * ease,
+                cam["yaw"],
+                cam["pitch"] + (ground_pitch - cam["pitch"]) * ease,
+            )
+            self.capture(uptilt, force=True)
+
+        # 정지 화면은 물리를 안 돌리고 **마지막 PNG 를 복사**한다. 다시 렌더하면
+        # 같은 장면을 수십 번 그리느라 960×720 에서 프레임당 124ms 를 버린다.
+        if freeze_seconds > 0 and self._paths:
+            import shutil
+
+            last = self._paths[-1]
+            for _ in range(int(round(freeze_seconds * out_fps))):
+                path = self.dir / f"frame_{self._written:05d}.png"
+                shutil.copyfile(last, path)
+                self._paths.append(path)
+                self._written += 1
+
+        return self._written - written0
 
     def finish(
         self,

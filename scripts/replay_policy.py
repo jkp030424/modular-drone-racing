@@ -111,6 +111,9 @@ def run_episode(
     recorder: FrameRecorder | None = None,
     set_view: bool = False,
     legacy_yaw: bool = False,
+    epilogue: float = 0.0,
+    freeze: float = 0.0,
+    epilogue_zoom: float = 2.2,
 ) -> dict:
     obs, _ = env.reset(seed=seed)
     inner = env.unwrapped
@@ -182,6 +185,18 @@ def run_episode(
         if terminated or truncated:
             laps = int(info.get("laps", 0))
             reason = str(info.get("termination", "unknown"))
+            # **종료 직후 몇 초를 더 담는다.** 에피소드가 끝나는 프레임에서 영상을 끊으면
+            # 기체가 추락한 것인지 그냥 낮게 나는 것인지 화면으로 구분되지 않는다
+            # (실패 영상의 용도가 "여기서 막힌다" 를 보여주는 것이라 치명적이다).
+            # 물리만 계속 돌려 지면에 닿는 장면까지 붙인다 — 그러면 충돌은 알아서 읽히므로
+            # 화면에 덧그리는 표시는 두지 않는다 (`FrameRecorder.epilogue` 주석).
+            if recorder is not None and epilogue > 0:
+                recorder.epilogue(
+                    _uptilt_from_obs(obs),
+                    seconds=epilogue,
+                    freeze_seconds=freeze,
+                    zoom=epilogue_zoom,
+                )
             break
 
     return {
@@ -286,6 +301,20 @@ def main() -> None:
         help="PNG 만 남기고 mp4 합치기를 건너뛴다",
     )
     ap.add_argument(
+        "--record-after", type=float, default=0.0, metavar="SEC",
+        help="종료 후 물리만 더 돌려 N초 추가 녹화 (충돌 장면 · 실패 영상에 쓴다)",
+    )
+    ap.add_argument(
+        "--record-freeze", type=float, default=0.8, metavar="SEC",
+        help="--record-after 끝에서 마지막 프레임을 N초 정지 (기본 0.8)",
+    )
+    ap.add_argument(
+        # 1.8 은 kidney 103 실측(접지 후 3.6m 미끄러짐)에 맞춘 값이다. 2.2 로 빼면
+        # 미끄러짐은 다 담기지만 Crazyflie 가 몇 픽셀짜리 점이 되어 접지가 안 읽힌다.
+        "--record-after-zoom", type=float, default=1.8, metavar="X",
+        help="에필로그에서 카메라를 X배 빼서 미끄러지는 거리를 담는다 (기본 1.8)",
+    )
+    ap.add_argument(
         "--record-axes", action="store_true",
         help="녹화 화면에 동체 축·속도 벡터를 그린다 (--axes 의 디버그 선은 오프라인 렌더에 안 나온다)",
     )
@@ -301,10 +330,24 @@ def main() -> None:
     ap.add_argument("--deg", type=float, default=20.0, help="자세 교란 ±deg")
     ap.add_argument("--vel", type=float, default=0.5, help="속도 교란 ±m/s")
     ap.add_argument("--ang-vel", type=float, default=1.0, help="각속도 교란 ±rad/s")
+    ap.add_argument("--z-bump", type=float, default=0.0, help="시작 고도 추가 [m] (P1 뱅크 드릴 재생용)")
     args = ap.parse_args()
 
     model = PPO.load(args.model, device="cpu")
-    perturb = InitPerturb(args.pos, np.deg2rad(args.deg), args.vel, args.ang_vel)
+    # `--deg` 하나를 뱅크·요 양쪽에 준다 — 이전 동작(롤·피치·요 공통 반경)과 같은 크기다.
+    # z_bump 는 기본 0 으로 둔다: CLAUDE.md 에 적힌 교란 성적(±0.5m/±20° 에서 20/20 등)이
+    # 고도 가산 없는 값이라, 기본값을 0.6 으로 두면 같은 명령이 다른 실험이 된다.
+    perturb = InitPerturb(
+        pos=args.pos,
+        # 수직도 `--pos` 와 같은 반경으로 흔든다. 학습 기본값(`pos_z=0`)과 다른 이유는
+        # 위에 적은 것과 같다 — CLAUDE.md 의 ±0.5m·±20° 성적이 **3축 전부** 흔든 값이다.
+        pos_z=args.pos,
+        bank=np.deg2rad(args.deg),
+        yaw=np.deg2rad(args.deg),
+        vel=args.vel,
+        ang_vel=args.ang_vel,
+        z_bump=args.z_bump,
+    )
 
     plan = [(False, args.episodes)] if not args.perturb else [(True, args.episodes)]
     if args.perturbed:
@@ -424,6 +467,9 @@ def main() -> None:
                     fpv=fpv,
                     recorder=recorder,
                     legacy_yaw=args.legacy_abs_yaw,
+                    epilogue=args.record_after,
+                    freeze=args.record_freeze,
+                    epilogue_zoom=args.record_after_zoom,
                     # 이 창(=이 env)의 첫 에피소드에만 건다. 구간이 바뀌면 env 를 새로
                     # 만들어 GUI 창도 새로 열리므로 그때 다시 한 번 걸어야 한다.
                     set_view=(i == 0 or args.cam_lock),

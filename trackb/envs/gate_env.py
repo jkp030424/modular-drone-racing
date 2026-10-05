@@ -42,12 +42,29 @@ _MEAN_TERMS = ("p_rate", "p_perc", "p_slip", "p_u")
 
 
 class InitPerturb(NamedTuple):
-    """에피소드 시작 상태 교란 폭. 각 성분은 ±반경(균등 분포)이다."""
+    """에피소드 시작 상태 교란 폭. 각 성분은 ±반경(균등 분포)이고 **램프 1.0 지점의 값**이다.
 
-    pos: float = 0.5  # [m]
-    rpy: float = np.deg2rad(20.0)  # [rad] — 롤·피치·요 각각
+    `GateEnv.set_bank_perturb_deg` 가 0 ~ `bank` 사이로 램프를 열고, **나머지 성분도 같은
+    비율로 같이 커진다.** 전부 같이 스케일하는 이유는 워밍스타트 유효 조건이다 — 램프 0 에서
+    교란이 **완전히** 없어야 그 지점의 초기 분포가 교란을 안 쓴 이전 단계(5c, `perturb_init:
+    false`)와 수치적으로 같아진다 (CLAUDE.md "워밍스타트가 유효한 조건": 판정 기준은 보상 항
+    목록이 아니라 **초기 분포의 보상**이다). 4단계 방위각 램프가 β_max=0 에서 3단계 트랙과
+    같아지도록 설계한 것과 같은 장치다.
+
+    `bank` 는 **총 뱅크각**이다 (롤·피치 각각이 아니다 — `_perturb_initial_state` 주석).
+    `z_bump` 는 그 뱅크에서 고도를 회복하는 데 필요한 여유고, 근거는 같은 함수의 주석.
+    """
+
+    pos: float = 0.5  # [m] 수평(xy) ±반경
+    # [m] 수직 ±반경. **기본 0 이다** — 고도 변동은 `z_bump` 가 뱅크에 비례해 공급하고,
+    # 둘을 같이 쓰면 상향 이탈이 0.5+0.6 로 관측 상한(0.674)을 넘는다. 과거 교란 실험
+    # (`replay_policy.py --pos/--deg`, CLAUDE.md 의 ±0.5m·±20° 성적)을 그대로 재현할 때만 쓴다.
+    pos_z: float = 0.0
+    bank: float = np.deg2rad(60.0)  # [rad] 총 뱅크각 ±반경 — P1 드릴의 램프 대상
+    yaw: float = np.deg2rad(20.0)  # [rad]
     vel: float = 0.5  # [m/s]
     ang_vel: float = 1.0  # [rad/s]
+    z_bump: float = 0.6  # [m] 뱅크 상한에서의 시작 고도 가산 (회복 여유)
 
 
 def default_track_path() -> Path:
@@ -111,6 +128,12 @@ class GateEnv(CTBRAviary):
         self._bearing_max_deg = 0.0 if self.BEARING_CEIL_DEG is None else float(self.BEARING_CEIL_DEG)
         self._gate_bearing = 0.0
         self._base_track = self.TRACK
+
+        # 초기 뱅크 교란 램프 (P1). 방위각 램프와 **같은 규약**이다: InitPerturb.bank 가
+        # 상한이고 학습 중에는 콜백이 0 에서부터 넓힌다. 콜백이 없는 평가·재생 경로에서는
+        # 상한 그대로 쓴다 (= 최종 난이도). 교란이 꺼져 있으면 0 이고 setter 는 무해하다.
+        self.BANK_CEIL_DEG = 0.0 if init_perturb is None else float(np.rad2deg(init_perturb.bank))
+        self._bank_perturb_deg = self.BANK_CEIL_DEG
 
         # 카메라 업틸트 범위 [rad]. YAML 은 스칼라(고정)도 [lo, hi](랜덤화)도 받는다.
         raw = self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]
@@ -294,6 +317,16 @@ class GateEnv(CTBRAviary):
             return
         self._bearing_max_deg = float(np.clip(value, 0.0, self.BEARING_CEIL_DEG))
 
+    def set_bank_perturb_deg(self, value: float) -> None:
+        """초기 뱅크 교란 범위를 넓힌다 (P1 드릴. 학습 콜백이 env_method 로 호출).
+
+        `set_bearing_max_deg` 와 같은 규약 — 상한(`InitPerturb.bank`)을 넘지 않고, 교란이
+        꺼진 env 에서는 아무 일도 하지 않으므로 콜백이 설정을 몰라도 무해하게 부를 수 있다.
+        """
+        if self.INIT_PERTURB is None or self.BANK_CEIL_DEG <= 0.0:
+            return
+        self._bank_perturb_deg = float(np.clip(value, 0.0, self.BANK_CEIL_DEG))
+
     def _resample_gate_bearing(self) -> None:
         """게이트를 U(-β_max, +β_max) 에서 뽑은 방위각으로 옮긴다.
 
@@ -322,13 +355,78 @@ class GateEnv(CTBRAviary):
         super().reset() 이 끝난 뒤(= PyBullet 월드가 초기화된 뒤) 바디 상태만 덮어쓰고
         캐시와 관측을 다시 만든다. BaseAviary 의 INIT_XYZS 를 건드리지 않으므로 교란이
         에피소드 간에 누적되지 않는다.
-        """
-        pos_r, rpy_r, vel_r, ang_r = self.INIT_PERTURB
-        rng = self.np_random
 
-        pos = self.TRACK.start_position + rng.uniform(-pos_r, pos_r, 3)
+        ── P1 뱅크 드릴: 이 교란이 **고도 손실 처방의 본체**다 ──────────────────────
+        5c 정책은 뱅크 30~50° 한 점의 트림만 외웠고, 그 밖(40~90°)에서는 명령 추력이
+        필요값과 **부호가 반대**였다 (kidney 50-60° 에서 c=−0.555, 필요 +0.572). 원인은
+        보상도 관측도 아니라 **그 구간이 커리큘럼에 한 번도 안 나온 것**이다 — circle 은
+        94.4% 의 스텝이 30~50° 안에 있고 50° 초과가 0.1% 다. 그래서 처방은 λ 가 아니라
+        **노출**이고, 그 노출을 가장 싸게 주는 지점이 에피소드 시작 상태다
+        (CLAUDE.md "실패 구간이 미방문 구간이면 보상이 아니라 노출이 처방").
+
+        **롤·피치를 독립으로 뽑으면 안 된다.** cos φ = cos(pitch)·cos(roll) 이므로 각각
+        60° 면 총 뱅크가 75.5° 이고 천장 t2w·cos φ = 2.25·0.25 = 0.56 < 1 — 어떤 추력을
+        줘도 고도를 못 버티는 (B) 영역이라 드릴이 아니라 그냥 사망이다. 총 뱅크 크기와
+        기울임 방향을 뽑아 역산한다 (body-z = (sp·cr, −sr, cp·cr) 를 목표 방향에 맞춘다).
+        이러면 총 뱅크가 정확히 `tilt` 라 상한 60° 의 천장이 1.125 > 1 로 **항상 복구 가능**
+        하다 (전출력 수직가속 +1.23 m/s²).
+
+        **z_bump 근거 — 60° 에서 복구에 필요한 고도.** "추력을 안 올린다"(= 지금 정책의
+        실제 행동) 를 가정한 보수 모델:
+          1. 반응 지연 0.25s (정책 12스텝) 동안 호버 추력 유지 → a_z = g(cos60°−1)
+             = −4.91 m/s² → 낙하 0.153m, v_z −1.23 m/s
+          2. ω_max 10 rad/s 로 60°(1.047 rad) 수평 복귀 = 0.105s. 그 구간 평균 cos φ
+             ≈ cos30° → a_z −1.31 m/s² → 낙하 0.136m, v_z −1.36 m/s
+          3. 수평에서 전출력 제동 a_z = g(t2w−1) = +12.3 m/s² → 낙하 1.36²/24.5 = 0.076m
+          합계 **0.365m**. 여기에 초기 v_z 교란 −0.5 m/s 가 0.355s 동안 더해져 ≈0.18m,
+          제동 거리도 늘어 **총 ≈0.55m**. → **z_bump 0.6m** (게이트 높이 1.05 → 시작 1.65).
+        낙하량이 1−cos(tilt) 에 거의 비례하므로 가산도 **뽑힌 뱅크에 비례**해서 준다
+        (램프 비율이 아니다 — 같은 램프 안에서도 얕은 뱅크는 여유가 덜 필요하다).
+
+        **상한은 관측 분포가 정한다.** 더 올리면 노출 구멍을 메우려다 **새 분포 이동**을
+        만든다 (CLAUDE.md "이전 단계에서 상수였는데 다음 단계에서 변하는 관측 차원"):
+        5b circle 의 관측 2번(`p_gi.z`) 실측 범위가 [0.000, 0.674] 이라 게이트 높이 기준
+        +0.674m 가 학습된 상한이다. 0.6m 는 그 안쪽(여유 0.074m)이고, 위 물리 요구값
+        0.55m 가 마침 거기 들어맞는다 — 우연이지만 들어맞지 않았다면 램프 상한을
+        60° 보다 낮춰야 했다.
+
+        **나머지 교란도 같은 비율로 스케일한다.** 램프 0 에서 교란이 완전히 0 이어야
+        5c 체크포인트의 초기 분포와 같아져 워밍스타트가 성립한다 (InitPerturb 주석).
+        """
+        cfg = self.INIT_PERTURB
+        rng = self.np_random
+        # 램프 비율. 상한이 0(= 뱅크 드릴을 안 쓰는 호출 경로)이면 교란을 전부 그대로 쓴다.
+        frac = (
+            1.0
+            if self.BANK_CEIL_DEG <= 0.0
+            else float(np.clip(self._bank_perturb_deg / self.BANK_CEIL_DEG, 0.0, 1.0))
+        )
+        pos_r, vel_r, ang_r = cfg.pos * frac, cfg.vel * frac, cfg.ang_vel * frac
+        bank_r, yaw_r = cfg.bank * frac, cfg.yaw * frac
+
+        # 자세를 먼저 뽑는다 — 고도 가산이 **뽑힌 뱅크에 비례**하기 때문이다 (아래).
+        tilt = float(rng.uniform(0.0, bank_r))
+        azim = float(rng.uniform(-np.pi, np.pi))
+        roll = float(-np.arcsin(np.sin(tilt) * np.sin(azim)))
+        pitch = float(np.arctan2(np.sin(tilt) * np.cos(azim), np.cos(tilt)))
+        rpy = np.array([roll, pitch, self.TRACK.start_yaw + rng.uniform(-yaw_r, yaw_r)])
+
+        # 고도 가산은 램프 비율이 아니라 **이 에피소드에 실제로 뽑힌 뱅크**에 비례한다.
+        # 램프 비율에 걸면 같은 램프 안의 얕은 뱅크 에피소드가 쓸데없이 높이 떠서 관측
+        # 상한(+0.674m)을 그만큼 더 먹고, 반대로 깊은 뱅크가 낮은 고도에서 시작하는
+        # 조합(= 복구 불가)이 남는다. 비례로 묶으면 "필요한 만큼만" 올라가고 그 조합이
+        # 구조적으로 안 나온다. `cfg.bank` 로 나누므로 상한 뱅크에서 정확히 z_bump 다.
+        z_offset = cfg.z_bump * (tilt / cfg.bank) if cfg.bank > 0 else 0.0
+        pos = self.TRACK.start_position + np.array(
+            [
+                rng.uniform(-pos_r, pos_r),
+                rng.uniform(-pos_r, pos_r),
+                # 수직 교란은 **별도 반경**이고 기본 0 이다 (InitPerturb.pos_z 주석) —
+                # z_bump 와 더해지면 상향 이탈이 관측 상한을 넘는다.
+                rng.uniform(-cfg.pos_z * frac, cfg.pos_z * frac) + z_offset,
+            ]
+        )
         pos[2] = max(pos[2], 0.1)  # 시작하자마자 지면에 박히면 교란이 아니라 그냥 실패다
-        rpy = np.array([0.0, 0.0, self.TRACK.start_yaw]) + rng.uniform(-rpy_r, rpy_r, 3)
 
         p.resetBasePositionAndOrientation(
             self.DRONE_IDS[0], pos, p.getQuaternionFromEuler(rpy), physicsClientId=self.CLIENT
