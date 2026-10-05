@@ -57,6 +57,35 @@ WATCH = [
 SURVIVE_STEPS = 96  # 2초 @48Hz — 스텝 기준 생존의 보조 지표
 V_OFFSETS = [1, 10, 20, 30]  # 전환 후 V 를 읽는 지점
 
+# 지면 충돌과 프레임 충돌을 가르는 높이 (`eval_bank_drill.GROUND_Z` 와 같은 값·같은 근거).
+# 게이트 중심이 1.05m 이라 프레임에 걸리면 끝 z 가 1.0 근처이고 지면이면 기체 반경(0.05)이다.
+GROUND_Z = 0.3
+# 이탈을 천장과 수평으로 가를 여유 [m]. 종료 스텝은 이미 경계를 넘은 상태라 z_max 바로
+# 아래까지 올라가 있으면 상향 이탈로 본다.
+CEIL_EPS = 0.2
+
+DEATH_MODES = ("지면", "천장", "프레임", "수평이탈", "역통과", "만기")
+
+
+def _death_mode(ep, track_obj) -> str:
+    """사망 모드 — **원인이 다르면 처방도 다르므로 종료 사유만으로는 부족하다.**
+
+    `crash` 하나에 고도 손실(지면)과 조준 실패(프레임)가 섞여 있고, 둘은 CLAUDE.md 가
+    별도 항목으로 분리해 둔 서로 다른 문제다. 실제로 P1+P2 에서 figure8 프레임 4/8 → 0/8
+    이 "고쳐진 것이 아니라 지면 8/8 로 **가려진 것**" 이었다 — 합쳐 세면 그 교체가 개선처럼
+    보인다. `out_of_bounds` 도 상향(천장)과 수평이 다른 실패다: 전자는 추력 과다,
+    후자는 선회 반경 부족이고 5회차에서 바뀔 것으로 기대하는 쪽은 전자가 아니다.
+    """
+    reason = ep["reason"]
+    z = float(ep["end_z"])
+    if reason == "crash":
+        return "지면" if z < GROUND_Z else "프레임"
+    if reason == "out_of_bounds":
+        return "천장" if z >= track_obj.bounds_z_max - CEIL_EPS else "수평이탈"
+    if reason == "reverse_pass":
+        return "역통과"
+    return "만기"
+
 
 def _laps(track_obj, episodes) -> float:
     """랩 = 통과 게이트 수 / 게이트 개수. info 누적값 대신 전환 횟수로 센다."""
@@ -134,6 +163,19 @@ def main() -> None:
     print(f"\n[3] circle_cw 랩 {cw_laps:.2f}  (학습 전 0.00 — 램프 대상으로 감시)")
     verdict = "유지" if circle_laps >= 5.0 else "★ 깨짐 — 중단 기준"
     print(f"[4] circle 랩 {circle_laps:.2f}  (기준 5.00 / 학습 전 6.00)  -> {verdict}")
+
+    # --- 사망 모드 (지면·천장·프레임) ---
+    print("\n[6] 사망 모드 — `crash` 를 지면(고도 손실)/프레임(조준)으로 가른다. "
+          "둘은 서로 다른 문제고 한쪽이 다른 쪽을 가린다")
+    print(f"{'트랙':<11} " + " ".join(f"{m:>9}" for m in DEATH_MODES))
+    for name, _ in WATCH:
+        eps, track_obj, _ = results[name]
+        modes = [_death_mode(e, track_obj) for e in eps]
+        cells = " ".join(
+            f"{modes.count(m)}/{len(eps)}".rjust(9) if modes.count(m) else f"{'·':>9}"
+            for m in DEATH_MODES
+        )
+        print(f"{name:<11} {cells}")
 
     # --- 판정 1·2·5: 전환 ---
     print(f"\n{'전환':<20} {'도달':>6} {'생존(다음전환)':>14} {'생존(+96스텝)':>13}")

@@ -20,6 +20,8 @@ import argparse
 import json
 import shutil
 import subprocess
+import sys
+import time
 from collections import deque
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +41,9 @@ from trackb.reward.monorace import default_reward_path
 from trackb.track.track import Track
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from frontier_collect import collect_bank  # noqa: E402
 
 
 def make_env(stage: int, track: Path, perturb: InitPerturb | None):
@@ -53,6 +58,26 @@ def make_env(stage: int, track: Path, perturb: InitPerturb | None):
         )
 
     return _init
+
+
+def _is_frontier(info: dict) -> bool:
+    """프런티어 리셋으로 시작한 에피소드인가 (5회차 처방 1).
+
+    **램프·트랙별 지표에서 전부 빼야 한다.** 그 에피소드는 트랙 중간 상태에서 출발하므로
+    세 게이팅 지표가 모두 거짓 신호를 낸다:
+
+      - `YawDrillCurriculumCallback` — `gate_idx >= 1` 이 **t=0 에 이미 참**이다. 통과를
+        한 번도 안 해도 성공으로 세어져 램프가 거짓 근거로 열린다.
+      - `BankPerturbCurriculumCallback` — 교란이 저장 상태에 덮여 **애초에 안 걸린다**.
+        거기서 1초 생존한 것은 뱅크 회복의 증거가 아니다.
+      - `TrackMixCurriculumCallback` — 랩이 **부분 랩**이다 (`laps` 는 0 에서 시작하지만
+        남은 거리가 1랩이 아니다). 비중이 실력과 무관하게 흔들린다.
+      - `PerTrackStatsCallback` — 통과 수·속도 분포가 시작점에 따라 달라져 **추세를 못
+        읽는다**. 5회차의 판정 지표(kidney 게이트 2 초과 등)는 정상 시작 기준이다.
+
+    네 경우 모두 예외가 안 나고 조용히 어긋난다. 그래서 집계 입구에서 한 번 거른다.
+    """
+    return bool(info.get("frontier_start", False))
 
 
 class RewardTermsCallback(BaseCallback):
@@ -274,7 +299,7 @@ class BankPerturbCurriculumCallback(BaseCallback):
 
     def _on_step(self) -> bool:
         for info in self.locals.get("infos", []):
-            if "episode" not in info:
+            if "episode" not in info or _is_frontier(info):
                 continue
             reason = info.get("termination", "timeout")
             length = int(info["episode"].get("l", 0))
@@ -336,7 +361,7 @@ class YawDrillCurriculumCallback(BaseCallback):
 
     def _on_step(self) -> bool:
         for info in self.locals.get("infos", []):
-            if "episode" not in info:
+            if "episode" not in info or _is_frontier(info):
                 continue
             ok = (
                 int(info.get("gate_idx", 0)) >= 1
@@ -406,6 +431,10 @@ class PerTrackStatsCallback(BaseCallback):
             if "episode" in info:
                 track = str(info.get("track", "unknown"))
                 ep = self._ep.pop(idx)
+                # 프런티어 시작 에피소드는 **버린다** (`_is_frontier` 주석). 누적은 그대로
+                # 받아 둬야 다음 에피소드 슬롯이 깨끗하게 시작한다 — pop 뒤에 거른다.
+                if _is_frontier(info):
+                    continue
                 self._hist(self._passes, track).append(int(ep["passes"]))
                 self._hist(self._laps, track).append(int(info.get("laps", 0)))
                 self._hist(self._speed_mean, track).append(ep["speed_sum"] / max(ep["n"], 1.0))
@@ -556,6 +585,8 @@ class TrackMixCurriculumCallback(BaseCallback):
         for info in self.locals.get("infos", []):
             if "episode" not in info:
                 continue
+            if _is_frontier(info):
+                continue
             track = str(info.get("track", ""))
             if track in self._outcomes:
                 # 순환 트랙은 success 가 없으므로 "랩 1회 이상" 이 성공이다. loop: false 트랙과
@@ -582,6 +613,96 @@ class TrackMixCurriculumCallback(BaseCallback):
 
         for track, count in self.counts.items():
             self.logger.record(f"curriculum/envs_{track}", count)
+        return True
+
+
+class FrontierResetCallback(BaseCallback):
+    """현재 정책이 **실제로 살아서 지나간 상태**를 모아 초기 분포로 되돌려 쓴다 (5회차 처방 1).
+
+    4회차와 같은 자리(노출)를 고치는데 **공급원이 다르다.** 4회차의 요 드릴은 "게이트가
+    뒤에 있다" 는 **방위**만 맞춘 합성 상황이었고, 실제 사망 상태와 **속도·거리 축에서
+    겹침이 0%** 였다 (`diag_frontier_gap.py`: 드릴 0.23~0.69 m/s · 2.4~3.4m 대 kidney
+    2.96~3.90 m/s · 11.45~11.59m). 방위는 100%/76% 로 겹치는데도 전이가 0 이었다 —
+    그래서 축을 골라 합성하지 않고 **상태를 그대로** 쓴다.
+
+    왜 이게 `V` 평탄 문제를 건드리는가: critic 이 그 구간을 −10 으로 평탄하게 학습해 두면
+    advantage ≈ 0 이라 **벌점을 더해도 흡수된다** (CLAUDE.md "critic 이 이미 손실 처리한
+    구간"). 처방은 그 구간을 **분포에 넣어** critic 이 "여기서도 회복 가능" 을 학습하게 하는
+    것이고, 그러려면 거기서 시작한 리턴 표본이 있어야 한다.
+
+    **재수집을 현재 정책으로 하므로 "생존이 늘면 리셋 분포도 앞으로 밀기" 가 자동이다.**
+    별도 스케줄이 없고, 따라서 **밀리는 양이 실력에 묶인다** — 스텝 수에 묶으면 4단계
+    램프에서 겪은 "범위가 실력을 앞질러 붕괴" 가 재현된다 (CLAUDE.md "램프 기준을 스텝
+    수가 아니라 성공률로"). `collect/*_steps` 가 그 "늘었는가" 의 증거다.
+
+    **circle·circle_cw 는 뱅크에 넣지 않는다** (`--frontier-tracks` 가 kidney·figure8 뿐).
+    뱅크가 트랙별 사전이라 그 트랙에는 키가 아예 없고, `GateEnv.reset` 이 키가 없으면
+    난수를 **뽑지도 않으므로** 앵커 경로가 수치적으로 이전과 같다 — 5c 에서 +189랩짜리
+    앵커를 유지하는 것이 혼합의 전제이고(호버 어트랙터 억제), 거기에 손대지 않는다.
+
+    수집 비용: 100 에피소드/트랙 × 2 트랙 ≈ 60초. 1M 스텝마다 = 8M 당 9회 ≈ 9분으로
+    8M 스텝 학습 시간 대비 무시할 수 있다 (실측, `--frontier-episodes 10` 에서 6초).
+    """
+
+    def __init__(
+        self,
+        tracks: list[Path],
+        stage: int,
+        prob: float = 0.3,
+        episodes: int = 100,
+        every: int = 1_000_000,
+        tail_drop: int = 48,
+        window: int = 96,
+    ):
+        super().__init__()
+        self.tracks = [str(t) for t in tracks]
+        self.stage = int(stage)
+        self.prob = float(prob)
+        self.episodes = int(episodes)
+        self.every = int(every)
+        self.tail_drop = int(tail_drop)
+        self.window = int(window)
+        self._next = 0
+        self._stats: dict[str, dict] = {}
+
+    def _collect(self) -> None:
+        t0 = time.time()
+        # 시드를 수집 회차마다 밀어 둔다 — 같은 시드를 다시 쓰면 정책이 변해도 같은
+        # 궤적 묶음을 보게 되어 "앞으로 밀기" 가 시드 운에 묶인다.
+        banks, stats = collect_bank(
+            self.model,
+            self.tracks,
+            self.stage,
+            self.episodes,
+            seed0=100_000 + self._next,
+            tail_drop=self.tail_drop,
+            window=self.window,
+        )
+        self.training_env.env_method("set_frontier_bank", banks, self.prob)
+        self._stats = stats
+        took = time.time() - t0
+        summary = " · ".join(
+            f"{n} {s['states']}상태/{s['steps_mean']:.0f}스텝/{s['gates_mean']:.2f}게이트"
+            for n, s in stats.items()
+        )
+        print(f"[frontier] 수집 @ {self.num_timesteps} steps ({took:.0f}s) — {summary}")
+
+    def _on_training_start(self) -> None:
+        self._collect()
+        self._next = self.every
+
+    def _on_step(self) -> bool:
+        if self.num_timesteps >= self._next:
+            self._collect()
+            self._next = self.num_timesteps + self.every
+
+        self.logger.record("frontier/prob", self.prob)
+        for name, s in self._stats.items():
+            # 수집 시점 성적이 "생존이 늘었는가" 의 지표다 — 학습 중 에피소드에는
+            # 프런티어 시작이 섞여 있어 길이·게이트 수를 그대로 읽으면 안 된다.
+            self.logger.record(f"collect_{name}/states", s["states"])
+            self.logger.record(f"collect_{name}/steps_mean", s["steps_mean"])
+            self.logger.record(f"collect_{name}/gates_mean", s["gates_mean"])
         return True
 
 
@@ -766,6 +887,14 @@ def main() -> None:
     # 트랙별 시작 env 슬롯 수. 생략하면 신규 트랙 1 env + 나머지를 앵커가 균등 분배.
     # 4회차 요청 비중은 `--track-mix 3 3 1 1` 이다 (기본값과 같지만 의도를 남긴다).
     ap.add_argument("--track-mix", type=int, nargs="+", default=None)
+    # 5회차 처방 1 — **프런티어 리셋**. 여기 적은 트랙만 현재 정책의 생존 상태에서 다시
+    # 시작한다. 앵커(circle·circle_cw)를 적지 않는 것이 요점이다 — 뱅크가 트랙별 사전이라
+    # 키가 없으면 reset 이 난수를 뽑지도 않아 앵커 경로가 수치적으로 이전과 같다
+    # (FrontierResetCallback 주석). 비우면 기능 전체가 꺼진다.
+    ap.add_argument("--frontier-tracks", type=str, nargs="+", default=None)
+    ap.add_argument("--frontier-prob", type=float, default=0.3, help="해당 트랙 에피소드 중 비율")
+    ap.add_argument("--frontier-episodes", type=int, default=100, help="수집 롤아웃 수/트랙")
+    ap.add_argument("--frontier-every", type=int, default=1_000_000, help="재수집 간격 [총 스텝]")
     ap.add_argument("--out", type=str, default="runs")
     args = ap.parse_args()
 
@@ -875,6 +1004,24 @@ def main() -> None:
         n_a = args.track_mix_anchors
         print(f"[train] 트랙 혼합: 앵커 {[t.stem for t in tracks[:n_a]]} + "
               f"램프 {[t.stem for t in tracks[n_a:]]}")
+    if args.frontier_tracks and args.frontier_prob > 0:
+        ft = [Path(t) for t in args.frontier_tracks]
+        unknown = {p.stem for p in ft} - {t.stem for t in tracks}
+        if unknown:
+            # 뱅크는 트랙 이름(YAML stem)으로 조회되므로 학습에 없는 트랙을 주면 **조용히**
+            # 아무 일도 안 일어난다. 처방이 꺼진 채 8M 을 도는 것이 가장 나쁜 실패다.
+            raise SystemExit(f"--frontier-tracks 가 --track 에 없다: {sorted(unknown)}")
+        callbacks.append(
+            FrontierResetCallback(
+                ft,
+                args.stage,
+                prob=args.frontier_prob,
+                episodes=args.frontier_episodes,
+                every=args.frontier_every,
+            )
+        )
+        print(f"[train] 프런티어 리셋: {[p.stem for p in ft]} {args.frontier_prob:.0%} · "
+              f"{args.frontier_episodes} 에피소드 수집 / {args.frontier_every:,} 스텝")
 
     model.learn(total_timesteps=args.timesteps, callback=callbacks, progress_bar=False)
     model.save(str(run_dir / "final_model"))

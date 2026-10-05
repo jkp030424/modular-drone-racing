@@ -37,6 +37,12 @@ from trackb.track.track import Track, check_gate_pass, check_gate_reverse_pass, 
 # 부분관측 잡음이 된다 — 정책이 광축 방향을 알 수 없으므로.
 _OBS_DIM = 21
 
+# 프런티어 리셋(5회차 처방 1)이 저장·복원하는 상태 한 줄의 길이:
+# pos(3) + quat(4) + vel(3) + ang_v(3) + gate_idx(1) + last_action(4).
+# 관측(21차원)이 아니라 **물리 상태 + 복원에 필요한 에피소드 상태**다 — 관측은 여기서
+# 다시 만들어진다 (업틸트처럼 이번 에피소드에서 새로 뽑는 성분이 있다).
+FRONTIER_DIM = 18
+
 # 구간 평균을 내는 상태 항. 나머지는 구간 내 1회만 발동하므로 그대로 더한다.
 _MEAN_TERMS = ("p_rate", "p_perc", "p_slip", "p_u")
 
@@ -147,6 +153,14 @@ class GateEnv(CTBRAviary):
             0.0 if init_perturb is None else float(np.rad2deg(init_perturb.yaw_drill))
         )
         self._yaw_drill_deg = self.YAW_DRILL_CEIL_DEG
+
+        # 프런티어 리셋 (5회차 처방 1). 트랙 이름 -> 저장된 상태 행렬. 콜백이
+        # set_frontier_bank 로 넣어 주기 전까지는 비어 있고, 비어 있으면 reset 경로가
+        # 교란 전용 경로와 **수치적으로 같다** (난수 호출도 늘지 않는다).
+        self._frontier_bank: dict[str, np.ndarray] = {}
+        self._frontier_prob = 0.0
+        # super().__init__ 안에서 _computeInfo 가 불리므로 미리 있어야 한다.
+        self._frontier_start = False
 
         # 카메라 업틸트 범위 [rad]. YAML 은 스칼라(고정)도 [lo, hi](랜덤화)도 받는다.
         raw = self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]
@@ -297,6 +311,7 @@ class GateEnv(CTBRAviary):
         # 가능하고, 그게 5a 를 정체시킨 yaw-lock 이다. wrap 을 풀어 부호까지 누적한다.
         self._yaw_prev = self.TRACK.start_yaw
         self._yaw_rotation = 0.0
+        self._frontier_start = False
         # super().reset() 안에서 _computeObs → _advance_gate_progress 가 불리므로 먼저 있어야 한다.
         self._prev_pos = self.TRACK.start_position.copy()
         self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
@@ -322,6 +337,22 @@ class GateEnv(CTBRAviary):
             # 그대로 "회전했다"고 적산된다 — 전방위 드릴에서는 그게 최대 π 라 yaw_follow
             # 지표가 통째로 망가진다 (±20° 교란일 때는 작아서 안 보였다).
             self._yaw_prev = float(self.rpy[0, 2])
+
+        # 프런티어 리셋은 **교란 뒤**에 온다. 저장된 상태가 위치·자세·속도를 전부 덮으므로
+        # 교란 결과는 버려진다 (그 상태는 실제 비행에서 나온 것이라 교란을 더할 대상이
+        # 아니다). 뽑기를 교란보다 **뒤에** 두는 이유는 난수 수열이다 — 뱅크가 비어 있으면
+        # 호출 자체가 없어 이전 단계와 수치적으로 같고, 있으면 교란의 난수 소비가
+        # 뱅크 유무와 무관하게 동일하다.
+        states = self._frontier_bank.get(self.TRACK_NAME)
+        if states is not None and len(states) > 0 and self._frontier_prob > 0.0:
+            if float(self.np_random.random()) < self._frontier_prob:
+                obs = self._restore_frontier_state(states)
+                self._frontier_start = True
+                # `info` 는 super().reset() 이 **복원 전에** 떠낸 스냅샷이다. 다시 만들지
+                # 않으면 `frontier_start` 가 False 로 남고 `gate_idx` 도 0 으로 남는다 —
+                # 둘 다 콜백의 게이팅 입력이라, 프런티어 에피소드가 "교란 없는 정상 시작"
+                # 으로 집계되어 램프가 거짓 근거로 열린다. 예외가 안 나는 종류다.
+                info = self._computeInfo()
         return obs, info
 
     def set_bearing_max_deg(self, value: float) -> None:
@@ -353,6 +384,114 @@ class GateEnv(CTBRAviary):
         if self.INIT_PERTURB is None or self.YAW_DRILL_CEIL_DEG <= 0.0:
             return
         self._yaw_drill_deg = float(np.clip(value, 0.0, self.YAW_DRILL_CEIL_DEG))
+
+    def set_frontier_bank(self, bank: dict[str, np.ndarray] | None, prob: float) -> None:
+        """프런티어 리셋 분포를 넣는다 (5회차 처방 1. 학습 콜백이 env_method 로 호출).
+
+        `bank` 는 **트랙 이름 -> (N, FRONTIER_DIM) 행렬**이다. 스칼라 배열 하나가 아니라
+        트랙별 사전인 이유는 혼합 커리큘럼이 **같은 env 슬롯의 트랙을 바꾸기 때문**이다
+        (`set_track`). 슬롯에 kidney 상태를 꽂아 둔 채 그 슬롯이 circle 로 재배정되면
+        circle 에서 kidney 좌표로 시작하게 되고, 예외가 아니라 **조용히 어긋난다**.
+        트랙 이름으로 찾으면 그 트랙의 상태만 쓰이고, 사전에 없는 트랙
+        (circle·circle_cw)은 **아무 영향도 받지 않는다** — "circle·circle_cw 는 변경 없음"
+        이 조건문이 아니라 자료 구조로 보장된다.
+        """
+        self._frontier_bank = (
+            {
+                str(name): np.asarray(rows, dtype=np.float32).reshape(-1, FRONTIER_DIM)
+                for name, rows in bank.items()
+            }
+            if bank
+            else {}
+        )
+        self._frontier_prob = float(np.clip(prob, 0.0, 1.0))
+
+    def _restore_frontier_state(self, states: np.ndarray) -> np.ndarray:
+        """저장된 상태 하나에서 에피소드를 시작한다 (5회차 처방 1의 본체).
+
+        ── 왜 "유사 상황" 이 아니라 상태 자체인가 ────────────────────────────────────
+        4회차(거울상 트랙 + 전방위 요 드릴)는 **전환 부호**를 노출했고 그 축에서는
+        작동했다 (circle_cw 0 → 4.25랩). 그런데 죽던 두 전환(kidney g1→g2 ·
+        figure8 g2→g3)에는 전이되지 않았다. `diag_frontier_gap.py` 로 재 보니 이유가
+        분명하다 — 드릴 초기 분포와 실제 사망 상태가 **속도·거리 축에서 전혀 겹치지
+        않는다**: 드릴은 속도 0.23~0.69 m/s · 게이트 거리 2.4~3.4m 인데, kidney 전환
+        직후는 2.96~3.90 m/s · 11.45~11.59m 이고 figure8 은 5.65~6.93 m/s · 6.6~9.5m 다
+        (겹침 0%). 방위는 100%/76% 겹쳤는데도 전이가 0% 였다 — **같은 방위를 거의 멈춰
+        서서 겪는 것은 3~7 m/s 로 긴 간격을 건너는 것과 다른 과제**다.
+        그래서 유사 상황을 합성하지 않고 **그 상태를 그대로 초기 분포에 넣는다.**
+
+        ── 왜 critic 쪽에서도 필요한가 ──────────────────────────────────────────────
+        그 구간에서 `V` 는 −10 으로 평탄하다 (CLAUDE.md "critic 이 이미 손실 처리한
+        구간엔 벌점 추가가 흡수된다"). 평탄의 처방은 둘뿐이고 — 분포에 넣어 "여기서도
+        회복 가능" 을 학습하게 하거나, 회복 행동을 노이즈 반경 안에 넣는 것 — 이것이
+        전자다. 에피소드가 **그 상태에서 시작**하면 그 뒤 전부가 새 리턴 표본이 되므로
+        critic 이 다시 추정할 수밖에 없다.
+
+        ── 복원해야 하는 것 (빠뜨리면 조용히 어긋난다) ──────────────────────────────
+        위치·자세·속도만 되돌리면 안 된다. 같이 맞춰야 하는 것 넷:
+          - **`_gate_idx`** — 목표 게이트가 처음 게이트로 남아 있으면 관측 0~2항이
+            엉뚱한 게이트 기준이 되어 그 상태가 아예 다른 상태가 된다.
+          - **`action_buffer`** (관측 12~15 = 마지막 CTBR 액션) — 0 으로 두면 "방금
+            아무 명령도 안 줬는데 6 m/s 로 날고 있다" 는, 비행 중에는 존재하지 않는
+            관측이 된다. `_prev_action` 도 같이 맞춰 첫 스텝 `p_Δu` 가 그 액션 기준이
+            되게 한다 (관측이 말하는 마지막 액션과 벌점 기준이 달라지면 안 된다).
+          - **`_prev_pos`/`_prev_dist`** — 트랙 시작점 기준으로 남으면 첫 스텝
+            `r_prog` 에 수 m 짜리 가짜 점프가 실린다 (`_perturb_initial_state` 와 같은 함정).
+          - **`_yaw_prev`** — 안 맞추면 첫 스텝에 시작 기수와의 차이가 통째로 "회전했다"
+            고 적산된다.
+        복원하지 **않는** 것은 업틸트다 — 에피소드 속성(장착각)이라 이번 reset 에서 뽑은
+        값을 그대로 쓴다. 상태 저장 시점의 값에 묶으면 랜덤화가 그만큼 좁아진다.
+
+        **`_laps` 는 0 에서 시작한다** — 중간 게이트에서 출발하므로 첫 랩은 부분 랩이다.
+        그래서 프런티어 에피소드는 `info["frontier_start"]` 로 표시하고, 랩·게이트 기반
+        게이팅(트랙 혼합·요 드릴)에서 **제외**한다. 안 하면 `gate_idx >= 1` 이 시작부터
+        참이라 요 드릴 램프가 거짓 근거로 열린다.
+        """
+        row = states[int(self.np_random.integers(len(states)))]
+        pos = np.asarray(row[0:3], dtype=float)
+        quat = np.asarray(row[3:7], dtype=float)
+        self._gate_idx = int(round(float(row[13]))) % len(self.TRACK.gates)
+        action = np.asarray(row[14:18], dtype=float)
+
+        p.resetBasePositionAndOrientation(
+            self.DRONE_IDS[0], pos, quat, physicsClientId=self.CLIENT
+        )
+        p.resetBaseVelocity(
+            self.DRONE_IDS[0],
+            linearVelocity=np.asarray(row[7:10], dtype=float),
+            angularVelocity=np.asarray(row[10:13], dtype=float),
+            physicsClientId=self.CLIENT,
+        )
+        self._updateAndStoreKinematicInformation()
+
+        for _ in range(self.ACTION_BUFFER_SIZE):
+            self.action_buffer.append(np.tile(action, (self.NUM_DRONES, 1)))
+        self._prev_action = action.copy()
+        self._prev_pos = self.pos[0, :].copy()
+        self._prev_dist = float(
+            np.linalg.norm(self.TRACK.gates[self._gate_idx].position - self._prev_pos)
+        )
+        self._yaw_prev = float(self.rpy[0, 2])
+        return self._build_observation().reshape(1, _OBS_DIM).astype(np.float32)
+
+    def frontier_state(self, action: np.ndarray) -> np.ndarray:
+        """현재 상태를 프런티어 뱅크 한 줄로 떠낸다 (수집 경로가 매 스텝 부른다).
+
+        복원 쪽(`_restore_frontier_state`)과 **같은 파일에 두는 것이 요점**이다 — 열 순서가
+        어긋나면 속도가 각속도로 들어가는 식으로 조용히 깨진다. 각속도는 `self.ang_v`
+        (= 월드 기준) 이고 `resetBaseVelocity` 도 월드 기준이라 변환이 필요 없다
+        (CTBR 쪽의 동체 각속도와 혼동하지 말 것 — CLAUDE.md "좌표계").
+        """
+        return np.concatenate(
+            [
+                self.pos[0, :],
+                self.quat[0, :],
+                self.vel[0, :],
+                self.ang_v[0, :],
+                [float(self._gate_idx)],
+                np.asarray(action, dtype=float).reshape(4),
+            ]
+        ).astype(np.float32)
 
     def _resample_gate_bearing(self) -> None:
         """게이트를 U(-β_max, +β_max) 에서 뽑은 방위각으로 옮긴다.
@@ -791,6 +930,11 @@ class GateEnv(CTBRAviary):
             "gate_bearing": self._gate_bearing,
             "yaw_rotation": self._yaw_rotation,
             "reward_terms": dict(self._last_reward_terms),  # 학습 곡선 로깅용 항별 분해
+            # 이 에피소드가 프런티어 리셋으로 시작했는가 (5회차 처방 1). **게이팅에서 빼기
+            # 위한 플래그다** — 중간 게이트에서 출발하므로 `gate_idx >= 1` 이 시작부터
+            # 참이고 `laps` 는 부분 랩이다. 안 빼면 요 드릴 램프가 거짓 근거로 열리고
+            # 트랙 혼합 비중이 통과하지 않은 트랙에서 올라간다.
+            "frontier_start": self._frontier_start,
         }
         reason = self._termination_reason()
         if reason is not None:
