@@ -62,6 +62,11 @@ class InitPerturb(NamedTuple):
     pos_z: float = 0.0
     bank: float = np.deg2rad(60.0)  # [rad] 총 뱅크각 ±반경 — P1 드릴의 램프 대상
     yaw: float = np.deg2rad(20.0)  # [rad]
+    # [rad] **전방위 베어링 드릴**의 요 범위 상한 (4회차 노출 처방 B). 위 `yaw` 와 더해져
+    # 실제 요 교란 폭이 되고, π 로 클립된다. `GateEnv.set_yaw_drill_deg` 가 0 에서부터
+    # 램프하는 **별도 축**이다 — 뱅크 램프(`frac`)와 곱해지지 않는다. 기본 0 이라
+    # 이 값을 주지 않는 기존 호출 경로(P1 bank_drill 등)는 수치적으로 전과 같다.
+    yaw_drill: float = 0.0
     vel: float = 0.5  # [m/s]
     ang_vel: float = 1.0  # [rad/s]
     z_bump: float = 0.6  # [m] 뱅크 상한에서의 시작 고도 가산 (회복 여유)
@@ -134,6 +139,14 @@ class GateEnv(CTBRAviary):
         # 상한 그대로 쓴다 (= 최종 난이도). 교란이 꺼져 있으면 0 이고 setter 는 무해하다.
         self.BANK_CEIL_DEG = 0.0 if init_perturb is None else float(np.rad2deg(init_perturb.bank))
         self._bank_perturb_deg = self.BANK_CEIL_DEG
+
+        # 전방위 베어링 드릴 램프 (4회차 처방 B). 뱅크 램프와 **독립된 축**이다 — 요는
+        # cos φ 에 안 들어가므로 복구 가능성을 바꾸지 않고(아래 _perturb_initial_state 주석),
+        # 둘을 곱하면 "뱅크가 열려야 베어링도 열린다" 는 없는 종속이 생긴다.
+        self.YAW_DRILL_CEIL_DEG = (
+            0.0 if init_perturb is None else float(np.rad2deg(init_perturb.yaw_drill))
+        )
+        self._yaw_drill_deg = self.YAW_DRILL_CEIL_DEG
 
         # 카메라 업틸트 범위 [rad]. YAML 은 스칼라(고정)도 [lo, hi](랜덤화)도 받는다.
         raw = self.REWARD_CONFIG.terms["p_perc"].params["camera_uptilt_deg"]
@@ -305,6 +318,10 @@ class GateEnv(CTBRAviary):
             # 첫 스텝 r_prog 에 교란량만큼의 가짜 점프가 실린다.
             self._prev_pos = self.pos[0, :].copy()
             self._prev_dist = float(np.linalg.norm(self.TRACK.gates[0].position - self._prev_pos))
+            # yaw 누적 기준도 교란 후 실제 기수로 다시 잡는다. 안 그러면 첫 스텝에 교란량이
+            # 그대로 "회전했다"고 적산된다 — 전방위 드릴에서는 그게 최대 π 라 yaw_follow
+            # 지표가 통째로 망가진다 (±20° 교란일 때는 작아서 안 보였다).
+            self._yaw_prev = float(self.rpy[0, 2])
         return obs, info
 
     def set_bearing_max_deg(self, value: float) -> None:
@@ -326,6 +343,16 @@ class GateEnv(CTBRAviary):
         if self.INIT_PERTURB is None or self.BANK_CEIL_DEG <= 0.0:
             return
         self._bank_perturb_deg = float(np.clip(value, 0.0, self.BANK_CEIL_DEG))
+
+    def set_yaw_drill_deg(self, value: float) -> None:
+        """전방위 베어링 드릴 범위를 넓힌다 (4회차 처방 B. 학습 콜백이 env_method 로 호출).
+
+        `set_bank_perturb_deg`·`set_bearing_max_deg` 와 같은 규약 — 상한
+        (`InitPerturb.yaw_drill`)을 넘지 않고, 드릴이 꺼진 env 에서는 아무 일도 하지 않는다.
+        """
+        if self.INIT_PERTURB is None or self.YAW_DRILL_CEIL_DEG <= 0.0:
+            return
+        self._yaw_drill_deg = float(np.clip(value, 0.0, self.YAW_DRILL_CEIL_DEG))
 
     def _resample_gate_bearing(self) -> None:
         """게이트를 U(-β_max, +β_max) 에서 뽑은 방위각으로 옮긴다.
@@ -392,6 +419,30 @@ class GateEnv(CTBRAviary):
 
         **나머지 교란도 같은 비율로 스케일한다.** 램프 0 에서 교란이 완전히 0 이어야
         5c 체크포인트의 초기 분포와 같아져 워밍스타트가 성립한다 (InitPerturb 주석).
+
+        ── 4회차 처방 B: 전방위 베어링 드릴 ───────────────────────────────────────
+        단일 circle 은 **반시계만** 돌아서 "게이트 i 중심을 게이트 i+1 로컬로 변환한"
+        벡터가 4개 전환 전부 (−6, +6) = **앞-왼쪽 한 점**이다. 정책은 그 한 점만 배웠고,
+        부호가 다른 전환(kidney g1→g2 = 뒤-왼쪽, figure8 g2→g3 = 앞-오른쪽)에서 무너졌다.
+        거울상 트랙(`circle_cw`)이 좌/우를 열지만 **앞/뒤는 트랙 기하로 열 수 없다** —
+        3종 통틀어 "뒤" 전환은 kidney g1→g2 단 하나이고, 트랙 기하는 안 바꾸는 것이
+        이 처방의 전제다. 그래서 같은 **상태 부류**(목표 게이트가 기수 뒤에 있다)를
+        시작 요로 공급한다: 요를 ±180° 까지 뽑으면 목표 게이트가 드론 기준 임의 방위
+        (뒤쪽 포함)에 놓인다. 트랙을 안 건드리고 **모든 트랙에** 그 노출이 깔린다.
+
+        **요는 복구 가능성을 바꾸지 않는다 — 그래서 z_bump 를 안 올린다.**
+        천장은 `t2w·cos φ` 이고 `cos φ = R[2,2] = cos(pitch)·cos(roll)` 이라 **요와
+        무관**하다 (회전 행렬의 요는 월드 z 축을 축으로 하는 회전이라 body-z 의 z 성분을
+        안 건드린다). 따라서 뱅크 60° × 요 180° 조합도 천장이 1.125 > 1 로 그대로
+        복구 가능이고, z_bump 근거인 3단 낙하 모델의 입력(tilt)도 바뀌지 않는다.
+        테스트로 고정: `test_yaw_drill_does_not_change_the_recoverable_cone`.
+        (요가 바꾸는 것은 "어느 쪽으로 가속하게 되는가" 뿐이고, 그건 정확히 이 드릴이
+        노출시키려는 것이다.)
+
+        **뱅크 램프와 곱하지 않는다.** `frac` 에 걸면 "뱅크가 열려야 베어링이 열린다" 는
+        없는 종속이 생긴다. 대신 **뽑는 횟수는 그대로 1회**다 (`rng.uniform` 호출을
+        늘리면 같은 시드의 이후 난수열이 전부 밀려 이전 실행 재현이 깨진다) — 폭만
+        더한다. 두 램프가 다 0 이면 폭이 정확히 0 이라 교란 없는 시작과 수치적으로 같다.
         """
         cfg = self.INIT_PERTURB
         rng = self.np_random
@@ -409,7 +460,10 @@ class GateEnv(CTBRAviary):
         azim = float(rng.uniform(-np.pi, np.pi))
         roll = float(-np.arcsin(np.sin(tilt) * np.sin(azim)))
         pitch = float(np.arctan2(np.sin(tilt) * np.cos(azim), np.cos(tilt)))
-        rpy = np.array([roll, pitch, self.TRACK.start_yaw + rng.uniform(-yaw_r, yaw_r)])
+        # 요 폭 = (뱅크 램프에 묶인 기존 교란) + (독립 램프인 전방위 드릴). π 로 클립 —
+        # 그 이상은 wrap 되어 같은 방위를 두 번 세는 것뿐이다.
+        yaw_spread = float(min(yaw_r + np.deg2rad(self._yaw_drill_deg), np.pi))
+        rpy = np.array([roll, pitch, self.TRACK.start_yaw + rng.uniform(-yaw_spread, yaw_spread)])
 
         # 고도 가산은 램프 비율이 아니라 **이 에피소드에 실제로 뽑힌 뱅크**에 비례한다.
         # 램프 비율에 걸면 같은 램프 안의 얕은 뱅크 에피소드가 쓸데없이 높이 떠서 관측

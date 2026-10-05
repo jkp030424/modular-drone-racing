@@ -8,6 +8,7 @@ import pytest
 
 from trackb.envs.gate_env import GateEnv, InitPerturb, default_track_path
 from trackb.envs.policy_repeat import PolicyRepeatWrapper
+from trackb.track.track import Track
 
 
 def test_observation_is_21_dim_and_finite():
@@ -489,3 +490,226 @@ def test_yaw_rotation_accumulates_unwrapped():
             break
     assert prev > np.pi  # 랩어라운드에서 끊기면 여기서 못 넘는다
     env.close()
+
+
+# ── 4회차 노출 처방 (A): circle 거울상 트랙 ────────────────────────────────────
+#
+# `circle` 은 반시계만 돈다. 그래서 "게이트 i 중심을 게이트 i+1 로컬로 변환한" 벡터가
+# 4개 전환 전부 (−6, +6) = **앞-왼쪽 한 점**이고, 5c 혼합에서 비중 6/8 이었던 그 한 점에
+# 정책이 과적합됐다 (kidney g1→g2 = 뒤-왼쪽, figure8 g2→g3 = 앞-오른쪽 에서 붕괴).
+# `circle_cw` 는 그 트랙의 x축 대칭이라 같은 벡터가 (−6, −6) = 앞-오른쪽으로 뒤집힌다.
+
+_CIRCLE = default_track_path().parent / "circle.yaml"
+_CIRCLE_CW = default_track_path().parent / "circle_cw.yaml"
+
+
+def _transition_local(track, i: int) -> np.ndarray:
+    """게이트 i 중심을 게이트 i+1 의 로컬 좌표로. 전환의 '부호' 가 이 벡터다.
+
+    x>0 = 다음 게이트 평면의 **뒤쪽**에서 출발, y>0 = **왼쪽**.
+    """
+    gates = track.gates
+    nxt = gates[(i + 1) % len(gates)]
+    return nxt.rotation().T @ (gates[i].position - nxt.position)
+
+
+def test_circle_cw_is_the_exact_mirror_and_flips_the_transition_side():
+    """거울상이 **정확히** 거울상이어야 하고, 그 결과 전환 부호가 좌→우로 뒤집혀야 한다.
+
+    둘 다 필요하다. 거울상 정확성만 보면 "새 기하를 안 들였다" 만 보장하고, 이 트랙을
+    만든 이유(부호 칸을 연다)는 확인되지 않는다. 반대로 부호만 보면 반지름·간격이
+    조용히 달라져 `circle` 앵커와 비교가 안 되는 트랙이 될 수 있다.
+    """
+    ccw, cw = Track.from_yaml(_CIRCLE), Track.from_yaml(_CIRCLE_CW)
+    assert len(cw.gates) == len(ccw.gates)
+
+    def mirror(v):
+        return np.array([v[0], -v[1], v[2]])
+
+    assert cw.start_position == pytest.approx(mirror(ccw.start_position))
+    assert cw.start_yaw == pytest.approx(-ccw.start_yaw)
+    for a, b in zip(ccw.gates, cw.gates):
+        assert b.position == pytest.approx(mirror(a.position))
+        # yaw 는 거울상에서 부호가 뒤집힌다 (±180° 는 같은 각이라 wrap 해서 본다).
+        assert np.cos(b.yaw + a.yaw) == pytest.approx(1.0, abs=1e-6)
+        assert (b.pitch, b.roll) == (a.pitch, a.roll) == (0.0, 0.0)
+
+    # 본론 — 전환 부호. ccw 는 4개 전부 앞-왼쪽, cw 는 4개 전부 앞-오른쪽이어야 한다.
+    for i in range(len(ccw.gates)):
+        a, b = _transition_local(ccw, i), _transition_local(cw, i)
+        assert a[0] < 0 and a[1] > 0, f"ccw g{i} 가 앞-왼쪽이 아니다: {a}"
+        assert b[0] < 0 and b[1] < 0, f"cw g{i} 가 앞-오른쪽이 아니다: {b}"
+        # 정확히 좌우 반전. 허용 오차 1e-3 은 YAML 이 라디안을 소수 4자리로 적어 둔 탓이다
+        # (1.5708 ≠ π/2, 그리고 ±180° 를 둘 다 +3.1416 으로 쓴다) — 실측 편차 0.09mm.
+        assert b[:2] == pytest.approx([a[0], -a[1]], abs=1e-3)
+
+
+@pytest.mark.parametrize("track", [_CIRCLE, _CIRCLE_CW], ids=["ccw", "cw"])
+def test_pass_and_reverse_judgments_hold_in_both_rotation_directions(track):
+    """통과·역통과 판정이 **양방향 트랙 전부**에서, **모든 게이트**에서 정상이어야 한다.
+
+    거울상 트랙은 게이트 법선이 전부 뒤집힌다. 판정이 월드 축 부호에 의존하는 구석이
+    남아 있으면 한쪽 방향에서만 맞고 반대 방향에서 정방향↔역방향이 뒤바뀐다 — 그러면
+    정상 통과가 `reverse_pass` 로 즉시 종료돼서 그 트랙은 **구조적으로 완주 불가**가
+    되고(이탈 원통 중심을 시작점으로 잡았을 때와 같은 종류의 조용한 실패), 학습이
+    "안 붙는" 것으로만 보인다. 그래서 혼합에 넣기 전에 게이트별로 직접 넣어 본다.
+    """
+    env = GateEnv(gui=False, curriculum_stage=5, track=track)
+    n = len(Track.from_yaml(track).gates)
+
+    for i in range(n):
+        # 정방향: 그 게이트 자신의 법선 방향으로 앞→뒤.
+        env.reset(seed=0)
+        for j in range(i):
+            _teleport_through_gate(env, gate_idx=j)
+        assert env._gate_idx == i
+        _teleport_through_gate(env, gate_idx=i)
+        assert env._last_pass, f"g{i} 정방향 통과가 안 세어진다"
+        assert not env._reverse_pass, f"g{i} 정방향이 역통과로 잡힌다"
+        assert env._gate_idx == (i + 1) % n, f"g{i} 통과 후 인덱스가 안 넘어간다"
+
+        # 역방향: 같은 게이트를 뒤→앞. 배타적이어야 한다 (둘 다 참이면 규칙이 무의미).
+        env.reset(seed=0)
+        for j in range(i):
+            _teleport_through_gate(env, gate_idx=j)
+        _teleport_reverse_through_gate(env, gate_idx=i)
+        assert env._reverse_pass, f"g{i} 역통과가 안 잡힌다"
+        assert not env._last_pass
+        assert env._gate_idx == i  # 인덱스 전진 없음
+        assert env._computeInfo()["termination"] == "reverse_pass"
+    env.close()
+
+
+@pytest.mark.parametrize("track", [_CIRCLE, _CIRCLE_CW], ids=["ccw", "cw"])
+def test_lap_wraps_in_both_rotation_directions(track):
+    """한 바퀴를 돌면 양방향 모두 목표가 첫 게이트로 돌아가고 랩이 1 올라간다."""
+    env = GateEnv(gui=False, curriculum_stage=5, track=track)
+    env.reset(seed=0)
+    for i in range(len(env.TRACK.gates)):
+        _teleport_through_gate(env, gate_idx=i)
+    assert env._gate_idx == 0
+    assert env._laps == 1
+    assert not env._succeeded and env._computeTerminated() is False
+    env.close()
+
+
+# ── 4회차 노출 처방 (B): 전방위 베어링 드릴 ────────────────────────────────────
+
+
+def test_yaw_drill_ramp_zero_reproduces_the_bank_only_start():
+    """드릴 램프 0 에서 초기 분포가 **P1(뱅크 드릴) 과 수치적으로 같아야** 한다.
+
+    워밍스타트 유효 조건이다 (CLAUDE.md). 폭을 더하는 구현이라 `rng.uniform` **호출
+    횟수가 그대로**인 것도 같이 고정한다 — 호출을 늘리면 같은 시드의 이후 난수열이 전부
+    밀려서, 램프 0 인데도 위치·속도 교란이 달라진다 (요 폭만 보면 안 걸리는 종류).
+    """
+    base = GateEnv(gui=False, curriculum_stage=2, init_perturb=InitPerturb())
+    base.set_bank_perturb_deg(30.0)
+    states = []
+    for seed in range(4):
+        base.reset(seed=seed)
+        states.append((base.pos[0, :].copy(), base.rpy[0, :].copy(), base.vel[0, :].copy()))
+    base.close()
+
+    env = GateEnv(
+        gui=False, curriculum_stage=2, init_perturb=InitPerturb(yaw_drill=np.pi)
+    )
+    env.set_bank_perturb_deg(30.0)
+    env.set_yaw_drill_deg(0.0)
+    for seed, (pos, rpy, vel) in enumerate(states):
+        env.reset(seed=seed)
+        assert env.pos[0, :] == pytest.approx(pos, abs=1e-9)
+        assert env.rpy[0, :] == pytest.approx(rpy, abs=1e-9)
+        assert env.vel[0, :] == pytest.approx(vel, abs=1e-9)
+    env.close()
+
+
+def test_yaw_drill_puts_the_target_gate_at_any_bearing_including_behind():
+    """드릴 상한에서 목표 게이트가 기수 기준 **전방위**(뒤쪽 포함)에 나타나야 한다.
+
+    이 드릴의 존재 이유다. 3종 트랙 통틀어 "다음 게이트가 평면 뒤쪽" 전환은 kidney
+    g1→g2 **하나**이고, 트랙 기하를 안 바꾸는 것이 이 처방의 전제라 그 칸을 기하로는
+    못 채운다. 같은 **상태 부류**(목표가 기수 뒤)를 시작 요로 모든 트랙에 깔아 준다.
+    """
+    env = GateEnv(
+        gui=False,
+        curriculum_stage=5,
+        track=_CIRCLE,
+        init_perturb=InitPerturb(yaw_drill=np.pi),
+    )
+    bearings = []
+    for seed in range(40):
+        env.reset(seed=seed)
+        to_gate = env.TRACK.gates[0].position - env.pos[0, :]
+        heading = float(env.rpy[0, 2])
+        bearings.append(
+            (np.arctan2(to_gate[1], to_gate[0]) - heading + np.pi) % (2 * np.pi) - np.pi
+        )
+    deg = np.degrees(np.abs(bearings))
+    assert deg.max() > 150.0, "뒤쪽(>150°)이 한 번도 안 나오면 드릴이 성립하지 않는다"
+    assert np.mean(deg > 90.0) > 0.2, f"뒤쪽 비중이 너무 낮다: {np.mean(deg > 90.0):.2f}"
+    assert np.mean(deg < 45.0) > 0.1, "정면 근처도 계속 나와야 한다 (기존 분포 유지)"
+    env.close()
+
+
+def test_yaw_drill_does_not_change_the_recoverable_cone():
+    """요는 복구 가능성을 **바꾸지 않는다** — 그래서 z_bump 를 올리지 않는다.
+
+    뱅크 교란의 상한 근거는 천장 `t2w·cos φ > 1` 이고, `cos φ = R[2,2] =
+    cos(pitch)·cos(roll)` 는 요와 **무관**하다 (요는 월드 z 축 회전이라 body-z 의 z
+    성분을 안 건드린다). 두 드릴을 동시에 켰을 때 복구 불가 조합이 생기지 않는지를
+    그 등식으로 직접 확인한다 — 롤·피치를 독립으로 뽑았을 때처럼 조용히 천장이 1 아래로
+    내려가는 종류의 실패를 막는 검사다.
+
+    같이 고정: 고도 가산도 요와 무관하므로 관측 상한(+0.674m) 안쪽에 그대로 남는다.
+    """
+    t2w = 2.25  # cf2x URDF. 이 값이 바뀌면 상한 60° 자체를 재검토해야 한다.
+    env = GateEnv(
+        gui=False,
+        curriculum_stage=2,
+        init_perturb=InitPerturb(bank=np.deg2rad(60.0), yaw_drill=np.pi),
+    )
+    gate_z = float(env.TRACK.gates[0].position[2])
+    tilts, saw_back = [], False
+    for seed in range(30):
+        env.reset(seed=seed)
+        roll, pitch, yaw = (float(v) for v in env.rpy[0, :])
+        rot = np.array(p.getMatrixFromQuaternion(p.getQuaternionFromEuler([roll, pitch, yaw]))).reshape(3, 3)
+        cos_phi = np.cos(pitch) * np.cos(roll)
+        assert rot[2, 2] == pytest.approx(cos_phi, abs=1e-9)  # 요가 cos φ 에 안 들어온다
+        assert t2w * cos_phi > 1.0, f"복구 불가 조합이 나왔다: cos φ={cos_phi:.3f}"
+        tilts.append(np.degrees(np.arccos(cos_phi)))
+        assert env.pos[0, 2] - gate_z <= 0.674  # 관측 분포 상한
+        saw_back |= abs((yaw - env.TRACK.start_yaw + np.pi) % (2 * np.pi) - np.pi) > np.pi / 2
+    assert max(tilts) <= 60.0 + 1e-6
+    assert max(tilts) > 30.0, "깊은 뱅크가 안 나오면 이 검사가 빈 검사다"
+    assert saw_back, "요가 뒤쪽까지 안 갔으면 조합을 검사한 게 아니다"
+    env.close()
+
+
+def test_set_yaw_drill_clips_and_is_harmless_without_perturbation():
+    """상한 클립 + 드릴이 꺼진 env 에서 무해 (`set_bank_perturb_deg` 와 같은 규약).
+
+    콜백은 트랙·설정을 모르는 채 모든 env 에 밀어넣으므로, 꺼진 쪽에서 조용히 분포를
+    넓히거나 예외를 내면 안 된다.
+    """
+    env = GateEnv(gui=False, curriculum_stage=2, init_perturb=InitPerturb(yaw_drill=np.pi))
+    env.set_yaw_drill_deg(500.0)
+    assert env._yaw_drill_deg == pytest.approx(180.0)
+    env.set_yaw_drill_deg(-5.0)
+    assert env._yaw_drill_deg == pytest.approx(0.0)
+    env.close()
+
+    plain = GateEnv(gui=False, curriculum_stage=2, init_perturb=InitPerturb())
+    plain.set_yaw_drill_deg(180.0)  # yaw_drill 기본 0 -> 무시돼야 한다
+    assert plain._yaw_drill_deg == pytest.approx(0.0)
+    plain.set_bank_perturb_deg(0.0)
+    plain.reset(seed=0)
+    assert plain.rpy[0, 2] == pytest.approx(plain.TRACK.start_yaw, abs=1e-9)
+    plain.close()
+
+    off = GateEnv(gui=False, curriculum_stage=2)  # 교란 자체가 꺼진 env
+    off.set_yaw_drill_deg(180.0)
+    off.reset(seed=0)
+    assert off.pos[0, :] == pytest.approx(off.TRACK.start_position, abs=1e-9)
+    off.close()

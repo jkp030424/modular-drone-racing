@@ -291,6 +291,71 @@ class BankPerturbCurriculumCallback(BaseCallback):
         return True
 
 
+class YawDrillCurriculumCallback(BaseCallback):
+    """시작 기수 교란을 0° -> 180° 로 넓힌다 (4회차 처방 B: 전방위 베어링 드릴).
+
+    `BankPerturbCurriculumCallback` 과 같은 기제이고 **램프 축만 다르다** — 뱅크와 곱하지
+    않는 이유는 `GateEnv._perturb_initial_state` 주석(요는 cos φ 에 안 들어가므로 복구
+    가능성을 바꾸지 않는다)에 있다.
+
+    **성공의 정의가 뱅크 드릴과 다르다.** 뱅크 드릴은 "교란에서 살아남았는가"(1초 생존)로
+    셌다 — 가르치는 것이 자세 회복이라 그게 맞는 판정이다. 이 드릴이 가르치는 것은
+    **엉뚱한 방위에서 목표 게이트로 다시 조준해 들어가는 것**이라, 생존은 너무 약하다
+    (기수가 뒤를 봐도 제자리에서 버티면 1초는 넘긴다 — 정확히 피하려는 호버 어트랙터다).
+
+    그래서 **"게이트 1개 이상 통과"** 로 센다. 랩으로는 못 센다 — 3종 전부 `loop: true` 라
+    `success` 종료가 없고 kidney·figure8 은 0 랩이라 램프가 영원히 안 열린다 (CLAUDE.md
+    "순환 트랙에는 성공 신호가 없다"). 통과 개수는 info 에 누적값이 없으므로 `gate_idx`
+    (순환 트랙에서 0 이면 아직 하나도 못 지난 것) 와 `laps` 로 본다. `loop: false` 트랙과
+    섞여도 되도록 `success` 도 인정한다.
+
+    트랙과 무관한 판정이라 트랙별로 쪼개지 않는다 — 재는 대상이 트랙 성능이 아니라
+    "임의 방위에서 조준이 되는가" 다. (트랙별 성적은 `PerTrackStatsCallback` 이 따로 남긴다.)
+    """
+
+    def __init__(
+        self,
+        ceil_deg: float,
+        step_deg: float = 20.0,
+        threshold: float = 0.8,
+        window: int = 100,
+    ):
+        super().__init__()
+        self.ceil_deg = float(ceil_deg)
+        self.step_deg = float(step_deg)
+        self.threshold = float(threshold)
+        self.window = int(window)
+        self.current_deg = 0.0
+        self._outcomes: deque[bool] = deque(maxlen=window)
+
+    def _on_training_start(self) -> None:
+        self._push()
+
+    def _push(self) -> None:
+        self.training_env.env_method("set_yaw_drill_deg", self.current_deg)
+
+    def _on_step(self) -> bool:
+        for info in self.locals.get("infos", []):
+            if "episode" not in info:
+                continue
+            ok = (
+                int(info.get("gate_idx", 0)) >= 1
+                or int(info.get("laps", 0)) >= 1
+                or info.get("termination") == "success"
+            )
+            self._outcomes.append(bool(ok))
+
+        if len(self._outcomes) == self.window and self.current_deg < self.ceil_deg:
+            if float(np.mean(self._outcomes)) >= self.threshold:
+                self.current_deg = min(self.current_deg + self.step_deg, self.ceil_deg)
+                self._push()
+                self._outcomes.clear()
+                print(f"[curriculum] yaw_drill -> {self.current_deg:.0f}° @ {self.num_timesteps} steps")
+
+        self.logger.record("curriculum/yaw_drill_deg", self.current_deg)
+        return True
+
+
 class PerTrackStatsCallback(BaseCallback):
     """지표를 **트랙별로** 쪼개 남긴다 (5c 트랙 혼합 전용).
 
@@ -394,6 +459,13 @@ class TrackMixCurriculumCallback(BaseCallback):
     **여기서는 램프가 멈춰도 덜 위험하다.** 4단계 방위각 램프는 멈추면 그 난이도에서 더 못
     가지만, 이쪽은 하한이 1 env(12.5%)라 멈춰도 새 트랙 학습은 계속 돈다. 램프는 **강조**를
     조절할 뿐이다. 그래서 문턱을 4단계와 같은 0.8 로 둔다.
+
+    **기준 트랙은 여러 개일 수 있다 (`n_anchors`).** 4회차 처방에서 `circle_cw` 가 들어오면서
+    필요해졌다 — 거울상 트랙은 "아직 못 나는 트랙" 이 아니라 **앵커의 반대 방향**이다.
+    (a) 램프 대상에 넣으면 1 env 에서 시작해 혼합의 요점인 좌/우 대칭이 안 생기고,
+    (b) 앵커 하한을 한 트랙에만 걸면 기준 비중이 한쪽 회전 방향으로 쏠린다. 그래서
+    앞 `n_anchors` 개를 앵커로 보고 **각각** `base_floor` 를 보장하며, 슬롯을 내주는 쪽은
+    그때 가장 많이 가진 앵커다 (한쪽만 깎여서 방향이 다시 치우치는 것을 막는다).
     """
 
     def __init__(
@@ -404,6 +476,8 @@ class TrackMixCurriculumCallback(BaseCallback):
         window: int = 30,
         base_floor: int = 2,
         new_cap: int = 3,
+        n_anchors: int = 1,
+        start_counts: list[int] | None = None,
     ):
         super().__init__()
         if len(tracks) < 2:
@@ -411,27 +485,60 @@ class TrackMixCurriculumCallback(BaseCallback):
         # 이름은 YAML stem 이다 — GateEnv 가 info["track"] 에 넣는 키와 같아야 집계가 맞는다.
         self.paths = {Path(t).stem: str(t) for t in tracks}
         track_names = [Path(t).stem for t in tracks]
-        # 0번이 **기준 트랙**이다 (이미 날 줄 아는 트랙 = circle). 나머지가 램프 대상.
-        self.base, self.new = track_names[0], track_names[1:]
+        if not 1 <= n_anchors < len(track_names):
+            raise ValueError(f"앵커 수가 트랙 수와 안 맞는다: {n_anchors} / {len(track_names)}")
+        # 앞 n_anchors 개가 **기준(앵커) 트랙**이다 (이미 날 줄 아는 트랙 = circle 양방향).
+        # 나머지가 램프 대상. `base` 는 레이아웃 접두사의 첫 트랙이다.
+        self.anchors, self.new = track_names[:n_anchors], track_names[n_anchors:]
+        self.base = self.anchors[0]
         self.n_envs = int(n_envs)
         self.threshold = float(threshold)
         self.window = int(window)
         self.base_floor = int(base_floor)
         self.new_cap = int(new_cap)
-        if self.base_floor + len(self.new) > n_envs:
-            raise ValueError(f"env {n_envs} 개로는 기준 {self.base_floor} + 신규 {len(self.new)} 를 못 채운다")
-        # 시작: 신규 트랙마다 1 env, 나머지는 전부 기준 트랙.
-        self.counts = {self.base: n_envs - len(self.new), **{t: 1 for t in self.new}}
+        if self.base_floor * len(self.anchors) + len(self.new) > n_envs:
+            raise ValueError(
+                f"env {n_envs} 개로는 앵커 {len(self.anchors)}×{self.base_floor} + "
+                f"신규 {len(self.new)} 를 못 채운다"
+            )
+        if start_counts is None:
+            # 기본: 신규 트랙마다 1 env, 나머지를 앵커들이 나눠 갖는다 (앞쪽이 잔여를 먹는다).
+            spare = n_envs - len(self.new)
+            base_counts = [
+                spare // len(self.anchors) + (1 if i < spare % len(self.anchors) else 0)
+                for i in range(len(self.anchors))
+            ]
+            counts = base_counts + [1] * len(self.new)
+        else:
+            counts = [int(c) for c in start_counts]
+            if len(counts) != len(track_names):
+                raise ValueError(f"시작 비중 개수가 트랙 수와 다르다: {counts}")
+            if sum(counts) != n_envs:
+                raise ValueError(f"시작 비중 합 {sum(counts)} != env {n_envs}")
+            if any(c < self.base_floor for c in counts[:n_anchors]):
+                raise ValueError(f"앵커 시작 비중이 하한 {self.base_floor} 아래다: {counts}")
+            if any(c < 1 for c in counts[n_anchors:]):
+                raise ValueError(f"램프 대상 트랙은 1 env 이상이어야 한다: {counts}")
+        self.counts = dict(zip(track_names, counts))
         self._outcomes: dict[str, deque[bool]] = {t: deque(maxlen=window) for t in self.new}
         self._assignment: list[str] = []
 
     def _layout(self) -> list[str]:
-        """env 인덱스 -> 트랙. 기준 트랙이 앞을 채운다 — 비중이 바뀌어도 **접두사가 안정**이라
+        """env 인덱스 -> 트랙. 앵커가 앞을 채운다 — 비중이 바뀌어도 **접두사가 안정**이라
         이미 그 트랙을 돌던 env 는 건드리지 않는다 (불필요한 트랙 교체 = 에피소드 낭비)."""
-        out = [self.base] * self.counts[self.base]
-        for t in self.new:
+        out: list[str] = []
+        for t in self.anchors + self.new:
             out += [t] * self.counts[t]
         return out
+
+    def _donor(self) -> str | None:
+        """슬롯을 내줄 앵커. 하한 위에 있는 앵커 중 **가장 많이 가진** 쪽 (없으면 None).
+
+        가장 많은 쪽에서 가져오는 이유는 균형이다 — 늘 첫 앵커에서 빼면 circle 양방향
+        비중이 한쪽으로 치우쳐서 좌/우 대칭 노출이라는 요점이 깨진다.
+        """
+        eligible = [t for t in self.anchors if self.counts[t] > self.base_floor]
+        return max(eligible, key=lambda t: self.counts[t]) if eligible else None
 
     def _push(self) -> None:
         layout = self._layout()
@@ -460,11 +567,14 @@ class TrackMixCurriculumCallback(BaseCallback):
             hist = self._outcomes[track]
             if len(hist) < self.window or self.counts[track] >= self.new_cap:
                 continue
-            if self.counts[self.base] <= self.base_floor:
+            # 슬롯은 **앵커 중 가장 많이 가진 쪽**에서 가져온다 (`_donor`). 늘 첫 앵커에서
+            # 빼면 circle 양방향 비중이 한쪽으로 쏠려 좌/우 대칭 노출이라는 요점이 깨진다.
+            donor = self._donor()
+            if donor is None:
                 continue
             if float(np.mean(hist)) >= self.threshold:
                 self.counts[track] += 1
-                self.counts[self.base] -= 1
+                self.counts[donor] -= 1
                 self._push()
                 # 새 비중의 성적은 아직 관측되지 않았다 (4단계 램프와 같은 이유).
                 hist.clear()
@@ -644,6 +754,18 @@ def main() -> None:
     # 5b circle 의 관측 2번 실측 상한 0.674m 안에 들어가는 한계이기도 하다.
     ap.add_argument("--bank-perturb-deg", type=float, default=60.0)
     ap.add_argument("--z-bump", type=float, default=0.6, help="램프 상한에서의 시작 고도 가산 [m]")
+    # 4회차 처방 (B) — **전방위 베어링 드릴** 램프 상한 [deg]. 에피소드 시작 기수를 ±이 값
+    # 안에서 뽑아 목표 게이트가 드론 기준 임의 방위(뒤쪽 포함)에 오게 한다. 0 이면 끈다.
+    # 뱅크 램프와 **독립 축**이다 (곱하지 않는다) — 요는 cos φ 에 안 들어가므로 뱅크 60° 와
+    # 겹쳐도 천장 1.125 > 1 이 그대로이고 `--z-bump` 를 바꿀 필요가 없다. 근거는
+    # GateEnv._perturb_initial_state 의 "4회차 처방 B" 절.
+    ap.add_argument("--yaw-drill-deg", type=float, default=0.0)
+    # 혼합에서 **앵커(기준) 트랙 개수**. `--track` 의 앞 n 개를 앵커로 본다. 4회차에서
+    # circle 양방향을 둘 다 앵커로 둬야 해서 필요해졌다 (TrackMixCurriculumCallback 주석).
+    ap.add_argument("--track-mix-anchors", type=int, default=1)
+    # 트랙별 시작 env 슬롯 수. 생략하면 신규 트랙 1 env + 나머지를 앵커가 균등 분배.
+    # 4회차 요청 비중은 `--track-mix 3 3 1 1` 이다 (기본값과 같지만 의도를 남긴다).
+    ap.add_argument("--track-mix", type=int, nargs="+", default=None)
     ap.add_argument("--out", type=str, default="runs")
     args = ap.parse_args()
 
@@ -655,7 +777,11 @@ def main() -> None:
     set_random_seed(args.seed)
     tracks = [Path(t) for t in args.track]
     perturb = (
-        InitPerturb(bank=np.deg2rad(args.bank_perturb_deg), z_bump=args.z_bump)
+        InitPerturb(
+            bank=np.deg2rad(args.bank_perturb_deg),
+            z_bump=args.z_bump,
+            yaw_drill=np.deg2rad(args.yaw_drill_deg),
+        )
         if args.perturb_init
         else None
     )
@@ -731,11 +857,24 @@ def main() -> None:
     if perturb is not None and args.bank_perturb_deg > 0:
         callbacks.append(BankPerturbCurriculumCallback(args.bank_perturb_deg))
         print(f"[train] 뱅크 교란 커리큘럼: 0° -> {args.bank_perturb_deg:.0f}° (생존률 게이팅)")
+    # 요 드릴도 같은 이유로 0 에서 시작해야 한다 (env 기본값은 상한이다).
+    if perturb is not None and args.yaw_drill_deg > 0:
+        callbacks.append(YawDrillCurriculumCallback(args.yaw_drill_deg))
+        print(f"[train] 전방위 베어링 드릴: 0° -> {args.yaw_drill_deg:.0f}° (게이트 통과 게이팅)")
     if len(tracks) > 1:
-        callbacks.append(TrackMixCurriculumCallback(tracks, args.n_envs))
+        callbacks.append(
+            TrackMixCurriculumCallback(
+                tracks,
+                args.n_envs,
+                n_anchors=args.track_mix_anchors,
+                start_counts=args.track_mix,
+            )
+        )
         # 전체 평균은 circle 이 가리므로 트랙별 지표가 없으면 5c 는 사실상 관측 불가다.
         callbacks.append(PerTrackStatsCallback())
-        print(f"[train] 트랙 혼합: 기준 {tracks[0].stem} + {[t.stem for t in tracks[1:]]}")
+        n_a = args.track_mix_anchors
+        print(f"[train] 트랙 혼합: 앵커 {[t.stem for t in tracks[:n_a]]} + "
+              f"램프 {[t.stem for t in tracks[n_a:]]}")
 
     model.learn(total_timesteps=args.timesteps, callback=callbacks, progress_bar=False)
     model.save(str(run_dir / "final_model"))
